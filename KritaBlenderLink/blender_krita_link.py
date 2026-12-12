@@ -10,7 +10,7 @@ from KritaBlenderLink.uvs_viewer import (
     select_uv_faces_in_krita,
 )
 from .ImageState import ImageState
-from .connection import ConnectionManager, change_memory
+from .connection import ConnectionManager, change_memory, link_image
 from .lb import ColorButtonFilter, close_and_unlink_shm, decode_uv_payload
 from .logger import logger
 from .qt_compat import (
