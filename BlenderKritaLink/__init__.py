@@ -4,6 +4,7 @@ import traceback
 from BlenderKritaLink.watch import UvWatch,ImagesStateWatch
 from .connection import KritaConnection
 from .image_manager import ImageManager
+from .kra_loader import BKL_OT_open_kra, BKL_OT_reload_kra, menu_func_open_kra
 from .ui import _PT_BlenderKritaLinkPanel
 from .logger import logger, configure_logger
 
@@ -27,6 +28,9 @@ def label_update(self, context):
 def port_update(self, context):
     new_port = int(context.scene.global_store.connection_port)
     configure_logger(new_port)
+    if KritaConnection.LINK_INSTANCE is None:
+        KritaConnection.PORT = new_port
+        return
     logger.info("updating port %s %s %s %s", KritaConnection.PORT, new_port, KritaConnection.LINK_INSTANCE.listener, KritaConnection.CONNECTION)
     if new_port == KritaConnection.PORT:
         return 
@@ -79,7 +83,7 @@ class DisconnectOperator(bpy.types.Operator):
     bl_label = "Disconnect"
 
     @classmethod
-    def pool(cls,context):
+    def poll(cls, context):
         return KritaConnection.CONNECTION is not None
 
     def execute(self, context):
@@ -101,6 +105,9 @@ def register():
     bpy.types.Scene.global_store = bpy.props.PointerProperty(type=GlobalStore)
     ImageManager()
     bpy.utils.register_class(DisconnectOperator)
+    bpy.utils.register_class(BKL_OT_open_kra)
+    bpy.utils.register_class(BKL_OT_reload_kra)
+    bpy.types.IMAGE_MT_image.append(menu_func_open_kra)
     bpy.app.timers.register(update_panel_watch, persistent=True)
     bpy.app.timers.register(init_connection,first_interval=0.2,persistent=True)
 
@@ -111,17 +118,42 @@ def register():
 
 
 def unregister():
-    KritaConnection.LINK_INSTANCE.cleanup()
-    bpy.utils.unregister_class(GlobalStore)
-    # bpy.utils.unregister_class(_PT_BlenderKritaLinkPanel)
-    bpy.utils.unregister_class(DisconnectOperator)
-    if  bpy.app.timers.is_registered(update_panel_watch):
+    if KritaConnection.LINK_INSTANCE is not None:
+        KritaConnection.LINK_INSTANCE.cleanup()
+    try:
+        bpy.types.IMAGE_MT_image.remove(menu_func_open_kra)
+    except Exception:
+        pass
+    try:
+        bpy.utils.unregister_class(_PT_BlenderKritaLinkPanel)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(GlobalStore)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(BKL_OT_reload_kra)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(BKL_OT_open_kra)
+    except RuntimeError:
+        pass
+    try:
+        bpy.utils.unregister_class(DisconnectOperator)
+    except RuntimeError:
+        pass
+    if bpy.app.timers.is_registered(init_connection):
+        bpy.app.timers.unregister(init_connection)
+    if bpy.app.timers.is_registered(update_panel_watch):
         bpy.app.timers.unregister(update_panel_watch)
-    if  bpy.app.timers.is_registered(UvWatch.instance.check_for_changes):
+    if UvWatch.instance is not None and bpy.app.timers.is_registered(UvWatch.instance.check_for_changes):
         bpy.app.timers.unregister(UvWatch.instance.check_for_changes)
-    if  bpy.app.timers.is_registered(ImagesStateWatch.instance.check_for_changes):
+    if ImagesStateWatch.instance is not None and bpy.app.timers.is_registered(ImagesStateWatch.instance.check_for_changes):
         bpy.app.timers.unregister(ImagesStateWatch.instance.check_for_changes)
-    del bpy.types.Scene.global_store 
+    if hasattr(bpy.types.Scene, "global_store"):
+        del bpy.types.Scene.global_store
 
 if __name__ == "__main__":
     register()

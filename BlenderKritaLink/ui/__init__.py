@@ -15,4 +15,8 @@ class _PT_BlenderKritaLinkPanel(bpy.types.Panel):
         self.layout.operator("object.disconnect_operator")
         self.layout.prop(bpy.context.scene.global_store, "sync_toggle")
         self.layout.prop(bpy.context.scene.global_store, "sync_interval")
+        self.layout.separator()
+        self.layout.operator("bkl.open_kra", icon="FILE_IMAGE")
+        if any(img.get("kra_path") for img in bpy.data.images):
+            self.layout.operator("bkl.reload_kra", icon="FILE_REFRESH")
 

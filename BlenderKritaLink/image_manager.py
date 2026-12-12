@@ -18,13 +18,25 @@ class ImageManager:
         logger.debug("mirror_image started")
         t = time.time()
         image = self.get_image(image_name)
-        if not image or "IMAGE UV_TEST".find(image.type) == -1:
-            logger.warning("object is not image. %s type: %s", self.IMAGE_NAME, image.type if image else "None")
+        if not image or image.type not in {"IMAGE", "UV_TEST"}:
+            logger.warning("object is not image. %s type: %s", image_name, image.type if image else "None")
             return
 
         logger.debug("mirror_image loaded in %s", time.time() - t)
         width = image.size[0]
         height = image.size[1]
+        expected = width * height * 4
+        if width <= 0 or height <= 0 or len(image_pixels) != expected:
+            logger.warning(
+                "mirror_image size mismatch for %s: expected=%s got=%s dim=%sx%s",
+                image_name,
+                expected,
+                len(image_pixels),
+                width,
+                height,
+            )
+            return
+
         logger.info(
             "mirror_image sizes: image=%s, input=%s, dim=%sx%s",
             len(image.pixels),
@@ -32,46 +44,37 @@ class ImageManager:
             width,
             height,
         )
-        logger.debug(
-            "bef reshaped details: input=%s, len=%s, w_ratio=%s, h_ratio=%s",
-            image_pixels,
-            len(image_pixels),
-            len(image_pixels) / width / 4,
-            len(image_pixels) / height / 4,
-        )
-        image_pixels = image_pixels.reshape(-1, 4)
-        logger.debug("reshaped complete")
-        if isinstance(image_pixels[0][0], np.uint16) or isinstance(
-            image_pixels[0][0], np.uint8
-        ):
-            image_pixels[:, [2, 0]] = image_pixels[:, [0, 2]]
-        logger.debug("flipped complete")
-
-        image_pixels.resize(len(image.pixels))
-        logger.debug("resized complete")
-        pixels_reshaped = image_pixels.reshape((height, width, 4))
-        logger.debug("reshaped2 complete")
-        mirrored_pixels = np.flipud(pixels_reshaped).flatten()
+        pixels_reshaped = np.array(image_pixels, copy=True).reshape((height, width, 4))
+        if pixels_reshaped.dtype in (np.uint8, np.uint16):
+            pixels_reshaped[:, :, [2, 0]] = pixels_reshaped[:, :, [0, 2]]
+        mirrored_pixels = np.flipud(pixels_reshaped).reshape(-1)
         logger.info(
             "mirror_image processed: mirrored=%s, reshaped=%s, time=%s",
             len(mirrored_pixels),
             len(pixels_reshaped),
             time.time() - t,
         )
-        logger.debug("pixel type details: %s %s type=%s", mirrored_pixels[0], mirrored_pixels[1], type(mirrored_pixels[0]))
 
-        if isinstance(mirrored_pixels[0], np.uint16):
-            mirrored_pixels = np.divide(
-                mirrored_pixels, np.array(np.float32(255 * 255))
-            )
+        if mirrored_pixels.dtype == np.uint16:
+            mirrored_pixels = mirrored_pixels.astype(np.float32) / np.float32(65535.0)
+        elif mirrored_pixels.dtype == np.uint8:
+            mirrored_pixels = mirrored_pixels.astype(np.float32) / np.float32(255.0)
+        else:
+            mirrored_pixels = mirrored_pixels.astype(np.float32, copy=False)
 
-        if isinstance(mirrored_pixels[0], np.uint8):
-            mirrored_pixels = np.divide(mirrored_pixels, np.array(np.float32(255)))
-        logger.debug("pixel division details: %s %s", mirrored_pixels[0], mirrored_pixels[1])
-
-        image.pixels.foreach_set(mirrored_pixels.astype(np.float32))
+        image.pixels.foreach_set(mirrored_pixels)
+        image.gl_free()
         image.update()
         image.update_tag()
+        wm = getattr(bpy.context, "window_manager", None)
+        if wm is not None:
+            for win in wm.windows:
+                screen = getattr(win, "screen", None)
+                if screen is None:
+                    continue
+                for area in screen.areas:
+                    if area.type in {"VIEW_3D", "IMAGE_EDITOR", "NODE_EDITOR"}:
+                        area.tag_redraw()
         logger.info("mirror_image completed in %s", time.time() - t)
 
         if image.is_float:  # I dont know what it is anymore and even how to test this
@@ -82,13 +85,13 @@ class ImageManager:
 
     def get_image(self, name=None):
         if name is not None:
-            return bpy.data.images[name]
+            return bpy.data.images.get(name)
         if not self.IMAGE_NAME:
             return None
-        return bpy.data.images[self.IMAGE_NAME]
+        return bpy.data.images.get(self.IMAGE_NAME)
 
     def get_image_from_name(self, name):
-        return bpy.data.images[name]
+        return bpy.data.images.get(name)
 
     def set_image_name(self, name: str | None):
         self.IMAGE_NAME = name

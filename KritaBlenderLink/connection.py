@@ -1,11 +1,11 @@
 from KritaBlenderLink.settings import Settings
 from krita import Krita
-from threading import Thread
+from threading import Thread, Lock
 from multiprocessing.connection import Client
 from multiprocessing import shared_memory
 import asyncio
 import traceback
-from .lb import shared_memory_context, check_shared_memory_exists
+from .lb import shared_memory_context, check_shared_memory_exists, make_shm_name, close_and_unlink_shm
 from .logger import logger, configure_logger
 
 
@@ -36,7 +36,8 @@ class MessageListener:
         ConnectionManager.listeners.append(self)
 
     def destroy(self):
-        ConnectionManager.listeners.remove(self)
+        if self in ConnectionManager.listeners:
+            ConnectionManager.listeners.remove(self)
 
     def recieve_message(self, message):
         self.fn(message)
@@ -56,6 +57,10 @@ class ConnectionManager:
     linked_images = {}
 
     def __init__(self) -> None:
+        self._send_lock = Lock()
+        self.on_disconnect = None
+        self.on_link_created = None
+        self.manually_unlinked = set()
         if Settings.getSetting("port") is not None:
             ConnectionManager.port = Settings.getSetting("port") 
         configure_logger(ConnectionManager.port)
@@ -68,8 +73,14 @@ class ConnectionManager:
         self.port = adr
         configure_logger(adr)
 
+    def _cleanup_linked_shm(self):
+        for img in self.linked_images.values():
+            close_and_unlink_shm(img.get("memoryObject"))
+            img["memoryObject"] = None
+
     def connect(self, on_connect, on_disconnect):
         self.on_disconnect = on_disconnect
+        self.manually_unlinked.clear()
         if self.connection:
             return
         else:
@@ -84,6 +95,8 @@ class ConnectionManager:
                     on_connect()
                     while True:
                         try:
+                            if self.connection is None or self.connection.closed:
+                                break
                             message_available = self.connection.poll(0.5)
                             if not message_available:
                                 continue
@@ -93,33 +106,33 @@ class ConnectionManager:
                             if message == "close":
                                 logger.info("closing connection message received")
                                 break
-                            if "imageData" not in message:
+                            if isinstance(message, dict) and "imageData" not in message:
                                 logger.debug("received message: %s", format_message(message))
                             self.emit_message(message)
                         except Exception as e:
                             logger.error("Error on receiving messages: %s\n%s", e, traceback.format_exc())
-                            self.connection = None
-                            for img_name,img in self.linked_images.items():
-                                if img["memoryObject"] and check_shared_memory_exists("krita-blender"+str(ConnectionManager.port)+"_"+str(img_name)):
-                                    img["memoryObject"].unlink()
-                                    img["memoryObject"]= None
                             break
             except Exception as conn_err:
                 logger.error("Failed to establish connection to Blender on port %s: %s", self.port, conn_err)
-            on_disconnect()
+            finally:
+                self.connection = None
+                self._cleanup_linked_shm()
+                self.linked_images = {}
+                on_disconnect()
 
-        t1 = Thread(target=thread)
+        t1 = Thread(target=thread, daemon=True)
         t1.start()
 
     def disconnect(self):
         """gets called when user closes connection"""
-
-        for img_name,img in self.linked_images.items():
-            if img["memoryObject"] and check_shared_memory_exists("krita-blender"+str(ConnectionManager.port)+"_"+str(img_name)):
-                img["memoryObject"].unlink()
+        self._cleanup_linked_shm()
         self.linked_images = {}
+        self.manually_unlinked.clear()
         if self.connection:
-            self.connection.close()
+            try:
+                self.connection.close()
+            except Exception:
+                pass
             self.connection = None
             if self.on_disconnect:
                 self.on_disconnect()
@@ -128,27 +141,19 @@ class ConnectionManager:
 
     def emit_message(self, message):
         """emits a message to all listeners inside this object"""
-        if isinstance(message, object) and "type" in message and "data" in message:
+        if isinstance(message, dict) and "type" in message and "data" in message:
             logger.debug("emitting message: listeners=%s msg=%s", ConnectionManager.listeners, format_message(message))
             event_type = message["type"]
-            for listener in ConnectionManager.listeners:
+            for listener in list(ConnectionManager.listeners):
                 if listener.event_type == event_type:
                     listener.recieve_message(message=message)
 
-    def resize_memory(self, canvas_bytes_len:int,image_name:str):
+    def resize_memory(self, canvas_bytes_len: int, image_name: str):
         logger.debug("unlink memory for %s", image_name)
         linked_image = self.linked_images[image_name]
-        try:
-            if linked_image["memoryObject"]:
-                linked_image["memoryObject"].unlink()
-
-        except Exception as e:
-            logger.debug("memory unlink exception: %s", e)
-        name ="krita-blender"+str(ConnectionManager.port)+"_"+str(image_name)
-
-        if linked_image["memoryObject"] and check_shared_memory_exists(name):
-            linked_image["memoryObject"].unlink()
-            linked_image["memoryObject"] = None
+        close_and_unlink_shm(linked_image.get("memoryObject"))
+        linked_image["memoryObject"] = None
+        name = make_shm_name(ConnectionManager.port, image_name)
 
         try:
             linked_image["memoryObject"] = shared_memory.SharedMemory(
@@ -162,28 +167,30 @@ class ConnectionManager:
             )
 
     def send_message(self, message):
-        if self.connection:
-            self.connection.send(message)
-        else:
-            logger.warning("no connection available to send message")
+        with self._send_lock:
+            if self.connection and not self.connection.closed:
+                self.connection.send(message)
+            else:
+                logger.warning("no connection available to send message")
 
-    def write_memory(self, bts,shm):
+    def write_memory(self, bts, shm):
         logger.debug("write_memory: shm=%s, size=%s", shm, len(bts))
         if shm is None:
             logger.warning("no memory object to write into")
             return
         shm.buf[: len(bts)] = bts
 
-    def remove_link(self,image_name:str):
-        keys = [x for x in self.linked_images.keys()]
-        if image_name in keys:
-            self.linked_images[image_name]["memoryObject"].unlink()
+    def remove_link(self, image_name: str, manual: bool = True):
+        if manual:
+            self.manually_unlinked.add(image_name)
+        if image_name in self.linked_images:
+            close_and_unlink_shm(self.linked_images[image_name].get("memoryObject"))
             del self.linked_images[image_name]
-        asyncio.run(self.request({"data": "", "type": "GET_IMAGES"}))
+        if self.connection:
+            asyncio.run(self.request({"data": "", "type": "GET_IMAGES"}))
 
-    def get_image(self,image_name:str):
-        return next(filter(lambda x: x["name"]==image_name,self.images))
-
+    def get_image(self, image_name: str):
+        return next((x for x in self.images if x["name"] == image_name), None)
 
     async def request(self, payload):
         if self.connection:
@@ -195,13 +202,19 @@ class ConnectionManager:
 
             async def task():
                 def on_nop(msg):
-                    logger.debug("future cancelled: request nop response received")
-                    if msg["requestId"] == self.requestId:
-                        future.cancel()
+                    if msg.get("requestId") == requestId:
+                        logger.debug("future cancelled: request nop response received")
+                        event_loop.call_soon_threadsafe(
+                            lambda: not future.done() and future.cancel()
+                        )
 
                 def on_success(msg):
+                    if msg.get("requestId") != requestId:
+                        return
                     logger.debug("future success: request response received")
-                    event_loop.call_soon_threadsafe(future.set_result, msg)
+                    event_loop.call_soon_threadsafe(
+                        lambda m=msg: not future.done() and future.set_result(m)
+                    )
 
                 failure_listener = MessageListener("nop", on_nop)
                 success_listener = MessageListener(payload["type"], on_success)
@@ -223,6 +236,7 @@ def link_image(image, conn_manager: ConnectionManager):
     doc = Krita.instance().activeDocument()
     depth = int(doc.colorDepth()[1:]) // 2
     size = [doc.width(), doc.height()]
+    conn_manager.manually_unlinked.discard(image["name"])
     conn_manager.linked_images[image["name"]] = {
         "type":"document",
         "document":doc,
@@ -240,6 +254,8 @@ def link_image(image, conn_manager: ConnectionManager):
     conn_manager.resize_memory(size[0] * size[1] * depth,image["name"])
 
     asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
+    if conn_manager.on_link_created is not None:
+        conn_manager.on_link_created(image["name"])
 
 
 def link_layer(image, conn_manager: ConnectionManager): 
@@ -248,6 +264,7 @@ def link_layer(image, conn_manager: ConnectionManager):
     size = [doc.width(), doc.height()]
     logger.info("linking active layer: %s", doc.activeNode().name() if doc.activeNode() else "None")
 
+    conn_manager.manually_unlinked.discard(image["name"])
     conn_manager.linked_images[image["name"]] = {
         "type":"layer",
         "document":doc,
@@ -256,6 +273,8 @@ def link_layer(image, conn_manager: ConnectionManager):
     }
     conn_manager.resize_memory(size[0] * size[1] * depth,image["name"])
     asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
+    if conn_manager.on_link_created is not None:
+        conn_manager.on_link_created(image["name"])
 
 
 def refresh_document(doc):  # TODO: duplicated code, move somewhere else
@@ -335,7 +354,7 @@ def open_as_new_document(image, conn_manager: ConnectionManager, link:bool = Fal
 
 def change_memory(conn_manager: ConnectionManager):
     """function to resize memory if image data is changed"""
-    for image_name,link_object in conn_manager.linked_images.items():
+    for image_name, link_object in list(conn_manager.linked_images.items()):
         logger.debug("change memory check")
         doc = link_object["document"]
         size = [doc.width(), doc.height()]
@@ -343,7 +362,7 @@ def change_memory(conn_manager: ConnectionManager):
         active_image = conn_manager.get_image(image_name)
         if not conn_manager.connection:
             return
-        elif not active_image or active_image["size"] != size:
+        elif active_image is None or active_image["size"] != size:
             asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
 
         if image_name not in conn_manager.linked_images.keys():

@@ -4,6 +4,7 @@ from BlenderKritaLink.connection import KritaConnection
 from BlenderKritaLink.uv_extractor import get_fast_hash, getUvOverlay
 
 from .image_manager import ImageManager
+from .kra_loader import check_kra_reloads
 from .logger import logger
 
 class UvWatch:
@@ -13,35 +14,36 @@ class UvWatch:
         UvWatch.instance= self
     
     def check_for_changes(self):
-        toggle = bpy.context.scene.global_store.sync_toggle
-        interval = bpy.context.scene.global_store.sync_interval
+        check_kra_reloads()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is None or not hasattr(scene, "global_store"):
+            return 0.5
+        toggle = scene.global_store.sync_toggle
+        interval = scene.global_store.sync_interval
         if not toggle or KritaConnection.CONNECTION is None:
             self.last_hash = None
             return interval
         t = time()
         try:
-            ImageManager.UPDATING_IMAGE.acquire()
-            logger.debug("perfcheck 1: %s", time()-t)
+            logger.debug("perfcheck 1: %s", time() - t)
             new_hash = get_fast_hash()
-            logger.debug("perfcheck 2: %s", time()-t)
+            logger.debug("perfcheck 2: %s", time() - t)
             logger.debug("hashing func: %s (last: %s)", new_hash, self.last_hash)
-            if new_hash != self.last_hash and KritaConnection.CONNECTION != None:
-                dd = getUvOverlay() 
+            if new_hash != self.last_hash and KritaConnection.CONNECTION is not None:
+                dd = getUvOverlay()
                 logger.info("uv data changed, sending overlay")
-                KritaConnection.CONNECTION.send(
-                            {
-                                "type": "GET_UV_OVERLAY",
-                                "data": dd,
-                                "noshow": True,
-                                "requestId": -1,
-                            }
-                        )
+                KritaConnection.send_message(
+                    {
+                        "type": "GET_UV_OVERLAY",
+                        "data": dd,
+                        "noshow": True,
+                        "requestId": -1,
+                    }
+                )
             self.last_hash = new_hash
         finally:
-            
-            ImageManager.UPDATING_IMAGE.release()
             logger.debug("sync interval: %s", interval)
-            return interval
+        return interval
 
 class ImagesStateWatch():
     instance = None
@@ -50,8 +52,12 @@ class ImagesStateWatch():
         ImagesStateWatch.instance = self
         
     def check_for_changes(self):
-        toggle = bpy.context.scene.global_store.sync_toggle
-        interval = bpy.context.scene.global_store.sync_interval
+        check_kra_reloads()
+        scene = getattr(bpy.context, "scene", None)
+        if scene is None or not hasattr(scene, "global_store"):
+            return 0.5
+        toggle = scene.global_store.sync_toggle
+        interval = scene.global_store.sync_interval
         if not toggle:
             return interval
 
@@ -70,7 +76,7 @@ class ImagesStateWatch():
             )
 
         new_hash = hash(frozenset(data))
-        if new_hash != self.last_hash and KritaConnection.CONNECTION != None:
+        if new_hash != self.last_hash and KritaConnection.CONNECTION is not None:
             data = []
             for image in bpy.data.images:
                 data.append(
@@ -83,11 +89,11 @@ class ImagesStateWatch():
                     }
                 )
             self.last_hash = new_hash
-            KritaConnection.CONNECTION.send(
+            KritaConnection.send_message(
                 {
                     "type": "GET_IMAGES",
                     "data": data,
                     "requestId": -1,
                 }
             )
-        return interval 
+        return interval

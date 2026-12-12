@@ -11,7 +11,9 @@
 !panel.png
 /KritaBlenderLink/__pycache__
 !KritaBlenderLink.desktop
+!install.ps1
 **/__pycache__
+*.pyc
 */.vscode
 connection/__pycache__
 KritaBlenderLink/krita.py

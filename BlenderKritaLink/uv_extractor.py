@@ -1833,18 +1833,31 @@ def getUvData():
                 list.append(loops)
     return list
 
+def _bmesh_copy_from_object(obj):
+    if obj.mode == "EDIT":
+        return bmesh.from_edit_mesh(obj.data).copy()
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    return bm
+
+
 def getUvOverlay():
     selected_objects = set(bpy.context.view_layer.objects.selected)
-    selected_objects.add(bpy.context.view_layer.objects.active)
-    list = []
+    active = bpy.context.view_layer.objects.active
+    if active is not None:
+        selected_objects.add(active)
+    result = []
     for obj in selected_objects:
+        if obj is None or obj.type != "MESH":
+            continue
         data = getUvFromObject(obj)
-        for d in data:
-            list.append(d)
-    return list
+        result.extend(data)
+    return result
+
 
 def getUvFromObject(selected_object):
-    # selected_object = bpy.context.view_layer.objects.active
+    if selected_object is None or selected_object.type != "MESH" or selected_object.data is None:
+        return []
     mode = selected_object.mode
 
     if not (
@@ -1856,39 +1869,40 @@ def getUvFromObject(selected_object):
         return []
 
     logger.debug("mode: %s", mode)
-    bm = None
-    data_copy = selected_object.data.copy()
-    bm = bmesh.new()
-    bm.from_mesh(data_copy)
+    bm = _bmesh_copy_from_object(selected_object)
+    try:
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        data = get_island_info_from_bmesh(bm, True)
+        result = []
+        uv_layer = bm.loops.layers.uv.active
+        if uv_layer is None:
+            return []
 
-    bm.verts.ensure_lookup_table()
-    bm.edges.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-    # pprint(bm.faces)
-    data = get_island_info_from_bmesh(bm, True)
-    list = []
-    uv_layer = bm.loops.layers.uv.active
-
-    for d in data:
-        fcs = d["faces"]
-        for f in fcs:
-            loops = []
-            for u in f["face"].loops:
-                loop = [u[uv_layer].uv[0], 1 - u[uv_layer].uv[1]]
-                loops.append(loop)
-            list.append(loops)
-    return list
+        for d in data:
+            for f in d["faces"]:
+                loops = []
+                for u in f["face"].loops:
+                    loop = [u[uv_layer].uv[0], 1 - u[uv_layer].uv[1]]
+                    loops.append(loop)
+                result.append(loops)
+        return result
+    finally:
+        bm.free()
 
 #code here is taken or heavily inspired from pribambase made by lampysprites
 
-def get_fast_hash(): 
+def get_fast_hash():
     raw_str = ""
     selected_objects = set(bpy.context.view_layer.objects.selected)
     if bpy.context.view_layer.objects.active is not None:
         selected_objects.add(bpy.context.view_layer.objects.active)
     t = time()
     for o in selected_objects:
-        raw_str+= o.name 
+        if o is None or o.type != "MESH" or o.data is None:
+            continue
+        raw_str += o.name
         mode = o.mode
         if not (
             hasattr(o.data, "uv_layers")
@@ -1898,29 +1912,25 @@ def get_fast_hash():
             logger.warning("does not have UV data.")
             continue
         logger.debug("mode: %s", mode)
-        bm = None
-        data_copy = o.data.copy()
-        bm = bmesh.new()
+        bm = _bmesh_copy_from_object(o)
         try:
-            bm.from_mesh(data_copy)
-
             bm.verts.ensure_lookup_table()
             bm.edges.ensure_lookup_table()
             bm.faces.ensure_lookup_table()
 
-            if not bm.loops.layers.uv:
+            uv_layer = bm.loops.layers.uv.active
+            if uv_layer is None:
                 continue
-            uv_layer = bm.loops.layers.uv.verify()
 
-            selected_faces = [f for f in bm.faces if f.select] 
+            selected_faces = [f for f in bm.faces if f.select]
             raw_str += str(len(selected_faces))
-            uv_sum=0.1235435
+            uv_sum = 0.1235435
 
-            for f in  islice(selected_faces,0,400,1):
+            for f in islice(selected_faces, 0, 400, 1):
                 for u in f.loops:
                     uv_sum += u[uv_layer].uv[0] + 1 - u[uv_layer].uv[1]
 
-            for f in  islice(selected_faces,400,100000,20):
+            for f in islice(selected_faces, 400, 100000, 20):
                 for u in f.loops:
                     uv_sum += u[uv_layer].uv[0] + 1 - u[uv_layer].uv[1]
             raw_str += str(uv_sum)
@@ -1929,7 +1939,6 @@ def get_fast_hash():
             logger.error("Error in get_fast_hash: %s\n%s", e, traceback.format_exc())
         finally:
             bm.free()
-            bpy.data.meshes.remove(data_copy)
 
     logger.debug("gethash: %s", time() - t)
     return hash(raw_str)

@@ -86,10 +86,14 @@ class ImageItem(QWidget):
         
         if unlinkImageAct is None or linkImageAct is None or linkLayer is None:
             return
-        unlinkImageAct.setDisabled(self.image["name"] not in self.conn_manager.linked_images.keys())
-        linkImageAct.setDisabled(self.image["name"] in self.conn_manager.linked_images.keys())
-        linkLayer.setDisabled(self.image["name"] in self.conn_manager.linked_images.keys())
+        is_linked = self.image["name"] in self.conn_manager.linked_images
+        unlinkImageAct.setDisabled(not is_linked)
+        linkImageAct.setDisabled(is_linked)
+        linkLayer.setDisabled(is_linked)
 
+        width = 0
+        height = 0
+        has_doc = False
         if (
             hasattr(Krita, "instance")
             and Krita.instance()
@@ -98,10 +102,13 @@ class ImageItem(QWidget):
             document = Krita.instance().activeDocument()
             height = document.height()
             width = document.width()
+            has_doc = True
 
-        if not (self.image_size[0] == width and self.image_size[1] == height):
-            unlinkImageAct.setDisabled(True)
+        if not has_doc:
+            openAct.setDisabled(True)
+        if not has_doc or not (self.image_size[0] == width and self.image_size[1] == height):
             linkImageAct.setDisabled(True)
+            linkLayer.setDisabled(True)
         
         action = cmenu.exec(self.mapToGlobal(event.pos()))
         logger.debug("ImageItem context menu action selected: %s", action.text() if action else "None")
@@ -134,7 +141,8 @@ class ImageItem(QWidget):
             height = document.height()
             width = document.width()
         else:
-            return super().mouseDoubleClickEvent(a0)
+            open_as_new_document(self.image, self.conn_manager, True)
+            return
         if self.image["name"] in  self.conn_manager.linked_images:
             self.conn_manager.remove_link(self.image["name"])
         elif not (self.image_size[0] == width and self.image_size[1] == height):

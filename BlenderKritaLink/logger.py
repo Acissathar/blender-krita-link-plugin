@@ -14,7 +14,7 @@ def configure_logger(port: int):
         65443: logging.ERROR,
         65444: logging.DEBUG,
     }
-    logger.setLevel(port_level_map.get(port, logging.CRITICAL))
+    logger.setLevel(port_level_map.get(port, logging.WARNING))
 
     handler = logging.StreamHandler()
     formatter = logging.Formatter("[BlenderKritaLink] %(levelname)s: %(message)s")

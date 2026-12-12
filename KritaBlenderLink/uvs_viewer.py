@@ -31,14 +31,22 @@ from .qt_compat import (
 )
 
 def ruler_correction():
-    qwin = Krita.instance().activeWindow().qwindow()
+    active_win = Krita.instance().activeWindow()
+    if active_win is None:
+        return [0, 0]
+    qwin = active_win.qwindow()
+    if qwin is None:
+        return [0, 0]
     pobj = qwin.findChild(QMdiSubWindow)
+    if pobj is None:
+        return [0, 0]
 
     view = None
     for c in pobj.children():
         if c.metaObject().className() == "KisView":
             view = c
-            # print(c)
+    if view is None:
+        return [0, 0]
     x = 0
     y = 0
     for c in view.children():
@@ -49,7 +57,6 @@ def ruler_correction():
                 x = w
             if w >= h:
                 y = h
-    # print(x, y)
     return [x, y]
 
 
@@ -121,22 +128,24 @@ class UvOverlay(QWidget):
         q_canvas.installEventFilter(self.ls)
 
         parent.installEventFilter(self)
-        self.update_stuff()
+        ruler_act = Krita.instance().action("view_ruler")
+        if ruler_act is not None:
+            ruler_act.triggered.connect(self.resize_handle)
         self._polygons = []
+        self.update_stuff()
 
     def update_stuff(self):
         active_window = Krita.instance().activeWindow()
-        if sip.isdeleted(active_window):
+        if active_window is None or sip.isdeleted(active_window):
             return
         active_view = active_window.activeView()
-        if sip.isdeleted(self.view)  or sip.isdeleted(active_view) or active_view != self.view:
+        if active_view is None or sip.isdeleted(self.view) or sip.isdeleted(active_view) or active_view != self.view:
             return
         document = self.view.document()
-        if sip.isdeleted(document):
+        if document is None or sip.isdeleted(document):
             return
         width = float(document.width())
         height = float(document.height())
-        # print("doc", width, height)
         self._polygons = []
 
         for p in UvOverlay.POLYGONS:
@@ -145,7 +154,6 @@ class UvOverlay(QWidget):
                 polygon.append(QPointF((v[0] - 0.5) * width, (v[1] - 0.5) * height))
             self._polygons.append(polygon)
 
-        Krita.instance().action("view_ruler").triggered.connect(self.resize_handle)
         self.resize_handle()
 
     def update_polygons(self, polygons):
@@ -190,20 +198,24 @@ class UvOverlay(QWidget):
         krita_instance = Krita.instance()
         document = krita_instance.activeDocument()
         if document:
+            width = float(document.width())
+            height = float(document.height())
             image_data = layer.projectionPixelData(0, 0, document.width(), document.height())
 
-# Konwertuj dane do obrazu QImage
             image = QImage(image_data, document.width(), document.height(), Format_ARGB32)
             logger.debug("exportImage QImage created: %s", image)
 
             painter = QPainter(image)
-            painter.translate(document.width()/2,document.height()/2)
+            painter.translate(width / 2, height / 2)
             painter.setRenderHint(Antialiasing, True)
             pen_weight = Settings.getSetting("uv_width") if Settings.getSetting("uv_width") is not None else 1
             painter.setPen(QPen(UvOverlay.COLOR, pen_weight, SolidLine))
 
-            for p in UvOverlay.INSTANCES_SET[0]._polygons:
-                painter.drawPolygon(p)            
+            for p in UvOverlay.POLYGONS:
+                polygon = QPolygonF()
+                for v in p:
+                    polygon.append(QPointF((v[0] - 0.5) * width, (v[1] - 0.5) * height))
+                painter.drawPolygon(polygon)
             painter.end()
             return image
 
@@ -216,8 +228,13 @@ class UvOverlay(QWidget):
         return super().eventFilter(obj, e)
 
     def resize_handle(self):
-        # print("resize !!!! ")
-        q_canvas = self.parent().findChild(QAbstractScrollArea).viewport()
+        parent = self.parent()
+        if parent is None:
+            return
+        scroll = parent.findChild(QAbstractScrollArea)
+        if scroll is None or scroll.viewport() is None:
+            return
+        q_canvas = scroll.viewport()
         x, y = ruler_correction()
         self.setGeometry(
             x, y, q_canvas.geometry().width(), q_canvas.geometry().height()
@@ -232,8 +249,7 @@ class UvOverlay(QWidget):
                 pp.append([v[0], v[1]])
             UvOverlay.POLYGONS.append(pp)
 
-        # print(UvOverlay.INSTANCES_SET)
+        UvOverlay.INSTANCES_SET = [ov for ov in UvOverlay.INSTANCES_SET if not sip.isdeleted(ov)]
         for ov in UvOverlay.INSTANCES_SET:
-            if not sip.isdeleted(ov):
-                ov.update_stuff()
-                ov.update()
+            ov.update_stuff()
+            ov.update()
