@@ -1,39 +1,34 @@
-from krita import Extension
-from krita import Krita, DockWidget, Notifier
-from threading import Thread
-import os as os
-import asyncio
-import zlib
-from KritaBlenderLink.uvs_viewer import UvOverlay, get_q_view
-from .qt_compat import (
-    uic,
-    sip,
-    QColorDialog,
-    QByteArray,
-    QTimer,
-    Qt,
-    QColor,
-    pyqtSignal,
-    Checked,
-    Unchecked,
-    ShowAlphaChannel,
-    HexArgb,
-)
+import os
 import time
 import traceback
+import zlib
 
-from .connection import (
-    ConnectionManager,
-    MessageListener,
-    change_memory,
-    format_message,
-    link_image,
+from krita import DockWidget, Extension, Krita, Notifier
+from KritaBlenderLink.uvs_viewer import (
+    UvOverlay,
+    get_q_view,
+    select_uv_faces_in_krita,
 )
-from .ui.ImageList import ImageList
-from .settings import Settings
 from .ImageState import ImageState
-from .lb import ColorButtonFilter, Debouncer, close_and_unlink_shm
+from .connection import ConnectionManager, change_memory
+from .lb import ColorButtonFilter, close_and_unlink_shm, decode_uv_payload
 from .logger import logger
+from .qt_compat import (
+    Checked,
+    HexArgb,
+    QByteArray,
+    QCheckBox,
+    QColor,
+    QColorDialog,
+    QTimer,
+    ShowAlphaChannel,
+    Unchecked,
+    pyqtSignal,
+    sip,
+    uic,
+)
+from .settings import Settings
+from .ui.ImageList import ImageList
 
 DOCKER_TITLE = "Blender Krita Link"
 
@@ -52,55 +47,53 @@ class BlenderKritaLinkExtension(Extension):
 
 
 class BlenderKritaLink(DockWidget):
-    listen_to_canvas_change = True
-    connection: ConnectionManager | None = None
-    advancedRefresh = 0  # 0 1 2 0-off 1-on 2-full
     connected_signal = pyqtSignal()
     disconnected_signal = pyqtSignal()
-    uv_overlay_signal = pyqtSignal(object)
-    uv_select_signal = pyqtSignal(object)
-    images_data_signal = pyqtSignal(object)
+    message_signal = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
-        logger.info("Docker init!!!")
-        logger.debug("Settings listenCanvas: %s", Settings.getSetting("listenCanvas"))
-        self.connection = ConnectionManager()
+        logger.info("Docker init")
+        self.connection = ConnectionManager(on_message_cb=self.message_signal.emit)
+        self.connection.on_link_created = self._on_link_created
+        self.connection.on_link_changed = self._update_ui_state
+
         self.avc_connected = False
         self._shortcuts_attached = False
-        self.refresh_time = 0
-        self.last_doc = None
+        self._in_flight = False
+        self._dirty = False
+        self._dirty_force = False
         self._last_sent_checksums = {}
-        self._deferred_send_timer = QTimer(self)
-        self._deferred_send_timer.setSingleShot(True)
-        self._deferred_send_timer.timeout.connect(lambda: self._send_pixels_now(force=True))
-        self.connection.on_link_created = self._on_link_created
-        self._live_poll_timer = QTimer(self)
-        self._live_poll_timer.setInterval(250)
-        self._live_poll_timer.timeout.connect(self._poll_live_changes)
-        self._live_poll_timer.start()
+
         self.connected_signal.connect(self._on_connected_ui)
         self.disconnected_signal.connect(self._on_disconnected_ui)
-        self.uv_overlay_signal.connect(self._handle_uv_overlay_ui)
-        self.uv_select_signal.connect(self._handle_uv_response_ui)
-        self.images_data_signal.connect(self._on_images_data_ui)
+        self.message_signal.connect(self._on_message_ui)
+
+        self._inflight_timeout_timer = QTimer(self)
+        self._inflight_timeout_timer.setSingleShot(True)
+        self._inflight_timeout_timer.setInterval(3000)
+        self._inflight_timeout_timer.timeout.connect(self._on_inflight_timeout)
+
+        self._safety_poll_timer = QTimer(self)
+        self._safety_poll_timer.setInterval(1000)
+        self._safety_poll_timer.timeout.connect(self._poll_safety_net)
+        self._safety_poll_timer.start()
+
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setInterval(2000)
+        self._reconnect_timer.timeout.connect(self._try_auto_connect)
+
         ImageState.instance.onImageDataChange.connect(
-            lambda x: [change_memory(self.connection), logger.info("image file changed")]
+            lambda _x: change_memory(self.connection)
         )
-        ImageState.instance.onPixelsChange.connect(
-            lambda x: self.on_update_image(x) and logger.debug("drawed smh")
-        )
+        ImageState.instance.onCanvasEdited.connect(self._on_canvas_edited)
+
         app_notifier: Notifier = Krita.instance().notifier()
+        app_notifier.viewCreated.connect(self._on_view_created)
+        app_notifier.viewClosed.connect(self.get_image_data)
+        app_notifier.imageClosed.connect(self.get_image_data)
 
-        app_notifier.imageClosed.connect(lambda: logger.info("image Closed"))
-        app_notifier.imageCreated.connect(lambda: logger.info("image Created"))
-
-        app_notifier.viewClosed.connect(lambda: logger.info("view closed!!!"))
-        app_notifier.viewCreated.connect(lambda x: logger.info("view Created: %s", x))
-        app_notifier.windowCreated.connect(lambda: logger.info("window Created"))
-        app_notifier.applicationClosing.connect(lambda: logger.info("app closing"))
-
-        self.setWindowTitle("Blender Krita Link")
+        self.setWindowTitle(DOCKER_TITLE)
         self.central_widget = uic.loadUi(
             os.path.join(
                 os.path.dirname(os.path.realpath(__file__)), "BlenderKritaLinkUI.ui"
@@ -108,15 +101,28 @@ class BlenderKritaLink(DockWidget):
         )
         self.setWidget(self.central_widget)
 
+        self.auto_connect_checkbox = QCheckBox("Auto-connect", self.central_widget)
+        self.auto_connect_checkbox.setToolTip("Automatically connect to Blender on startup and retry if disconnected")
+        self.auto_connect_checkbox.setCheckState(
+            Checked if Settings.getSetting("autoConnect") else Unchecked
+        )
+        self.auto_connect_checkbox.stateChanged.connect(self._on_auto_connect_changed)
+        self.central_widget.connection.layout().addWidget(self.auto_connect_checkbox)
+
+        self.crisp_uv_checkbox = QCheckBox("Crisp UVs (pixel art)", self.central_widget)
+        self.crisp_uv_checkbox.setToolTip("Disable antialiasing on UV overlay and UV face selection")
+        self.crisp_uv_checkbox.setCheckState(
+            Checked if Settings.getSetting("crispUVs") else Unchecked
+        )
+        self.crisp_uv_checkbox.stateChanged.connect(self._on_crisp_uv_changed)
+        self.central_widget.uvs.layout().addWidget(self.crisp_uv_checkbox)
+
         self.central_widget.SendOnDrawCheckbox.setCheckState(
             Checked if Settings.getSetting("listenCanvas") else Unchecked
         )
-        self.central_widget.SendOnDrawCheckbox.stateChanged.connect(
-            self.on_listen_change
-        )
+        self.central_widget.SendOnDrawCheckbox.stateChanged.connect(self.on_listen_change)
 
         def on_uv_show(state):
-            logger.info("uvshow changed %s", state)
             Settings.setSetting("showUVs", state == 2)
             for uo in UvOverlay.INSTANCES_SET:
                 if not sip.isdeleted(uo):
@@ -128,14 +134,8 @@ class BlenderKritaLink(DockWidget):
         self.central_widget.ShowUVCheckbox.stateChanged.connect(on_uv_show)
 
         def open_color_dialog():
-            color = QColorDialog.getColor(
-                initial=QColor(
-                    Settings.getSetting("uvColor")
-                    if Settings.getSetting("uvColor") is not None
-                    else "#000000"
-                ),
-                options=ShowAlphaChannel,
-            )
+            cur = Settings.getSetting("uvColor") or "#ff000000"
+            color = QColorDialog.getColor(initial=QColor(cur), options=ShowAlphaChannel)
             if not color.isValid():
                 return
             UvOverlay.COLOR = color
@@ -143,186 +143,149 @@ class BlenderKritaLink(DockWidget):
                 f"background-color: {color.name(HexArgb)};border: 2px solid #000000;"
             )
             Settings.setSetting("uvColor", color.name(HexArgb))
+            for uo in UvOverlay.INSTANCES_SET:
+                if not sip.isdeleted(uo):
+                    uo.update()
 
         def wheel_handler(delta):
-            color = Settings.getSetting("uvColor")
-            color = list(QColor(color).getHsv())
-            color[2] += delta.y() // 12
-            if color[2] < 0:
-                color[2] = 0
-            if color[2] > 255:
-                color[2] = 255
-
+            cur = Settings.getSetting("uvColor") or "#ff000000"
+            color = list(QColor(cur).getHsv())
+            color[2] = max(0, min(255, color[2] + delta.y() // 12))
             c = QColor()
             c.setHsv(color[0], color[1], color[2], color[3])
-            logger.debug("uvColor wheel handler Hsv: %s", color)
             UvOverlay.COLOR = c
-            color = Settings.setSetting("uvColor", c.name(HexArgb))
+            Settings.setSetting("uvColor", c.name(HexArgb))
             self.central_widget.UVColorButton.setStyleSheet(
                 f"background-color: {c.name(HexArgb)};border: 2px solid #000000;"
             )
+            for uo in UvOverlay.INSTANCES_SET:
+                if not sip.isdeleted(uo):
+                    uo.update()
 
         self.filter = ColorButtonFilter(open_color_dialog, wheel_handler=wheel_handler)
-        c = QColor(
-            Settings.getSetting("uvColor")
-            if Settings.getSetting("uvColor") is not None
-            else "#000000"
-        )
+        init_color = QColor(Settings.getSetting("uvColor") or "#ff000000")
         self.central_widget.UVColorButton.setStyleSheet(
-            f"background-color: {c.name(HexArgb)};border: 2px solid #000000;"
+            f"background-color: {init_color.name(HexArgb)};border: 2px solid #000000;"
         )
+        self.central_widget.UVColorButton.installEventFilter(self.filter)
 
-        def on_port_change(text):
-            try:
-                new_port = int(text)
-            except ValueError:
-                return
-            if not (1 <= new_port <= 65535):
-                return
-            try:
-                logger.debug(
-                    "on_port_change details: conn=%s, new=%s, current=%s",
-                    ConnectionManager.connection, new_port, ConnectionManager.port
-                )
-                if new_port != ConnectionManager.port:
+        def on_port_finished():
+            new_port = int(self.central_widget.connection_port.value())
+            if new_port != ConnectionManager.port:
+                if self.connection.connection is not None:
                     self.connection.disconnect()
-                    logger.info("disconnecting because port changed")
-            except Exception as e:
-                logger.error("Error in on_port_change: %s\n%s", e, traceback.format_exc())
-            finally:
                 ConnectionManager.port = new_port
             Settings.setSetting("port", ConnectionManager.port)
-            logger.info("port changed to: %s", ConnectionManager.port)
+            logger.info("port set to: %s", ConnectionManager.port)
 
         self.central_widget.connection_port.setValue(
             ConnectionManager.port
             if Settings.getSetting("port") is None
-            else Settings.getSetting("port")
+            else int(Settings.getSetting("port"))
         )
-        self.central_widget.connection_port.textChanged.connect(on_port_change)
-
-        def on_width_change(number):
-            Settings.setSetting("uv_width", number)
+        self.central_widget.connection_port.editingFinished.connect(on_port_finished)
 
         self.central_widget.uv_width.setValue(
-            1
-            if Settings.getSetting("uv_width") is None
-            else Settings.getSetting("uv_width")
+            1 if Settings.getSetting("uv_width") is None else Settings.getSetting("uv_width")
         )
-        self.central_widget.uv_width.valueChanged.connect(on_width_change)
-
-        self.select_uvs_debouncer = Debouncer(self.select_uvs, 0.2)
-        self.uv_overlay_debouncer = Debouncer(
-            self.get_uv_overlay, 0.2, self.attach_uv_viewer
+        self.central_widget.uv_width.valueChanged.connect(
+            lambda n: (
+                Settings.setSetting("uv_width", n),
+                [uo.update() for uo in UvOverlay.INSTANCES_SET if not sip.isdeleted(uo)],
+            )
         )
-        # creating debounce for clicking send data too many times in a second
-        self.send_pixels_debouncer = Debouncer(self.send_pixels, 0.2)
-
-        # self.centralWidget.UVColorButton.clicked.connect(openColorDialog)
-        self.central_widget.UVColorButton.installEventFilter(self.filter)
 
         self.central_widget.ConnectButton.clicked.connect(self.connect_blender)
-        self.central_widget.DisconnectButton.clicked.connect(self.connection.disconnect)
-        self.central_widget.SendDataButton.clicked.connect(
-            lambda: self._send_pixels_now(force=True)
-        )
+        self.central_widget.DisconnectButton.clicked.connect(self._on_manual_disconnect)
+        self.central_widget.SendDataButton.clicked.connect(lambda: self._request_send(force=True))
         self.central_widget.RefreshImagesButton.clicked.connect(self.get_image_data)
         self.central_widget.ExportUVButton.clicked.connect(self.uv_to_new_layer)
-        self.central_widget.SelectUVIslandsButton.clicked.connect(
-            self.select_uvs_debouncer.cal
-        )
-        self.central_widget.UVOverlayButton.clicked.connect(
-            self.uv_overlay_debouncer.cal
-        )
+        self.central_widget.SelectUVIslandsButton.clicked.connect(self.select_uvs)
+        self.central_widget.UVOverlayButton.clicked.connect(self.get_uv_overlay)
 
-        # here is the issue
         ImageList(parent=self.central_widget.ImagesFrame, con_manager=self.connection)
         self.central_widget.ImagesFrame.layout().addWidget(ImageList.instance)
 
-        app_notifier.viewCreated.connect(self.attach_uv_viewer)
-        app_notifier.viewCreated.connect(self.attach_shortcuts_listeners)
+        self.central_widget.image_search.textChanged.connect(ImageList.instance.set_filter)
 
-        logger.debug("central_widget details: %s %s", self.central_widget, self.central_widget.ConnectButton)
-        logger.debug(
-            "UI file path: %s",
-            os.path.join(
-                os.path.dirname(os.path.realpath(__file__)), "BlenderKritaLinkUI.ui"
+        self._update_ui_state()
+        if Settings.getSetting("autoConnect"):
+            self._reconnect_timer.start()
+            QTimer.singleShot(300, self._try_auto_connect)
+
+    def _on_auto_connect_changed(self, state):
+        enabled = state == 2
+        Settings.setSetting("autoConnect", enabled)
+        if enabled:
+            self._reconnect_timer.start()
+            self._try_auto_connect()
+        else:
+            self._reconnect_timer.stop()
+
+    def _on_crisp_uv_changed(self, state):
+        Settings.setSetting("crispUVs", state == 2)
+        for uo in UvOverlay.INSTANCES_SET:
+            if not sip.isdeleted(uo):
+                uo.update()
+
+    def _try_auto_connect(self):
+        if not Settings.getSetting("autoConnect"):
+            return
+        if self.connection.connection is None:
+            self.central_widget.ConnectionStatus.setText(
+                f"Status: waiting for Blender (port {ConnectionManager.port})..."
             )
+            self.connect_blender()
+
+    def _on_manual_disconnect(self):
+        self._reconnect_timer.stop()
+        self.connection.disconnect()
+
+    def _update_ui_state(self):
+        connected = self.connection is not None and self.connection.connection is not None
+        self.central_widget.DisconnectButton.setEnabled(connected)
+        self.central_widget.ConnectButton.setEnabled(not connected)
+        self.central_widget.blender_images.setEnabled(connected)
+        self.central_widget.uvs.setEnabled(connected)
+
+        doc = Krita.instance().activeDocument()
+        link_in_doc = connected and doc is not None and any(
+            value["document"] == doc for value in self.connection.linked_images.values()
         )
+        self.central_widget.SendDataButton.setEnabled(link_in_doc)
 
-        def image_search_change(text: str):
-            logger.debug("search change: %s", text)
-            ImageList.instance.update_images_list(ImageList.image_list, text)
-
-        self.central_widget.image_search.textChanged.connect(image_search_change)
-        self.last_send_pixels_time = 0
-        MessageListener("SELECT_UVS", self.uv_select_signal.emit)
-        MessageListener("GET_UV_OVERLAY", self.uv_overlay_signal.emit)
-        MessageListener("REFRESH", self.refresh_handle)
-
-        attach_watch = QTimer(self)
-        attach_watch.setInterval(300)
-        attach_watch.timeout.connect(self.attach_uv_viewer)
-        attach_watch.start()
-
-        def watch_disable():
-            self.central_widget.DisconnectButton.setEnabled(
-                self.connection.connection is not None
-            )
-            self.central_widget.ConnectButton.setEnabled(
-                self.connection.connection is None
-            )
-            self.central_widget.blender_images.setEnabled(
-                self.connection.connection is not None
-            )
-            self.central_widget.uvs.setEnabled(self.connection.connection is not None)
-
-            doc = Krita.instance().activeDocument()
-            link_in_doc = (
-                len(
-                    [
-                        (key, value)
-                        for key, value in self.connection.linked_images.items()
-                        if value["document"] == doc
-                    ]
-                )
-                > 0
-            )
-            self.central_widget.SendDataButton.setEnabled(link_in_doc)
-
-        disable_timer = QTimer(self)
-        disable_timer.setInterval(100)
-        disable_timer.timeout.connect(watch_disable)
-        disable_timer.start()
-
-    def refresh_handle(self, message):
-        self.refresh_time = 0
+    def _on_view_created(self, view=None):
+        self.attach_uv_viewer()
+        self.attach_shortcuts_listeners()
+        if view is not None:
+            ImageState.instance.attach_to_widget(get_q_view(view))
+        else:
+            win = Krita.instance().activeWindow()
+            if win is not None and win.activeView() is not None:
+                ImageState.instance.attach_to_widget(get_q_view(win.activeView()))
+        self._update_ui_state()
 
     def attach_shortcuts_listeners(self):
         if self._shortcuts_attached:
             return
         self._shortcuts_attached = True
-        logger.info("onviewcreated, attaching shortcuts listeners...")
 
-        def uv_show_toggle(_):
-            toggled_state = not Settings.getSetting("showUVs")
-            Settings.setSetting("showUVs", toggled_state)
-            self.central_widget.ShowUVCheckbox.setCheckState(Checked if toggled_state else Unchecked)
+        def uv_show_toggle(_=False):
+            toggled = not Settings.getSetting("showUVs")
+            Settings.setSetting("showUVs", toggled)
+            self.central_widget.ShowUVCheckbox.setCheckState(Checked if toggled else Unchecked)
             for uo in UvOverlay.INSTANCES_SET:
                 if not sip.isdeleted(uo):
                     uo.update()
 
         for act_name, handler in (
             ("UVsToggleOnOff", uv_show_toggle),
-            ("sendImage", self.send_pixels_debouncer.cal),
-            ("refreshUVs", self.uv_overlay_debouncer.cal),
+            ("sendImage", lambda _=False: self._request_send(force=True)),
+            ("refreshUVs", lambda _=False: self.get_uv_overlay()),
         ):
             act = Krita.instance().action(act_name)
             if act is not None:
                 act.triggered.connect(handler)
-
-        Krita.instance().notifier().viewClosed.connect(self.get_image_data)
-        Krita.instance().notifier().imageClosed.connect(self.get_image_data)
 
     def connect_blender(self):
         self.connection.connect(
@@ -332,188 +295,224 @@ class BlenderKritaLink(DockWidget):
         active_win = Krita.instance().activeWindow()
         if active_win is not None and not self.avc_connected:
             active_win.qwindow().activeViewChanged.connect(self.active_view_changed)
-            logger.info("connected krita to blender active view changed")
             self.avc_connected = True
 
     def _on_connected_ui(self):
-        self.central_widget.ConnectionStatus.setText("Status: blender connected")
-        Thread(target=self.get_image_data, daemon=True).start()
+        self._in_flight = False
+        self._dirty = False
+        self._inflight_timeout_timer.stop()
+        self._reconnect_timer.stop()
+        self.central_widget.ConnectionStatus.setText("Status: connected")
+        self._update_ui_state()
+        self.get_image_data()
 
     def _on_disconnected_ui(self):
+        self._in_flight = False
+        self._dirty = False
+        self._inflight_timeout_timer.stop()
         self._last_sent_checksums.clear()
-        self.central_widget.ConnectionStatus.setText("Status: blender disconnected")
+        if Settings.getSetting("autoConnect"):
+            self.central_widget.ConnectionStatus.setText(
+                f"Status: waiting for Blender (port {ConnectionManager.port})..."
+            )
+            if not self._reconnect_timer.isActive():
+                self._reconnect_timer.start()
+        else:
+            self.central_widget.ConnectionStatus.setText("Status: blender disconnected")
         UvOverlay.set_polygons([])
         ImageList.instance.clear_signal.emit()
+        self._update_ui_state()
+
+    def _on_message_ui(self, message):
+        if not isinstance(message, dict) or "type" not in message:
+            return
+        self.connection.resolve_reply(message)
+        msg_type = message["type"]
+        if msg_type == "REFRESH":
+            self._on_refresh_ack()
+        elif msg_type == "GET_IMAGES" and "data" in message:
+            self._on_images_data_ui(message["data"])
+        elif msg_type == "GET_UV_OVERLAY" and "data" in message:
+            self._handle_uv_overlay_ui(message["data"])
+        elif msg_type == "SELECT_UVS" and "data" in message:
+            self._handle_uv_response_ui(message["data"])
 
     def _on_link_created(self, image_name: str):
         for k in list(self._last_sent_checksums.keys()):
             if k[0] == image_name:
                 del self._last_sent_checksums[k]
-        self._schedule_send(delay_ms=0, force=True)
-
-    def _schedule_send(self, delay_ms: int = 0, force: bool = True):
-        if delay_ms <= 0:
-            self._deferred_send_timer.stop()
-            self._send_pixels_now(force=force)
-        else:
-            self._deferred_send_timer.start(delay_ms)
-
-    def _poll_live_changes(self):
-        if self.connection is None or self.connection.connection is None:
-            return
-        if not Settings.getSetting("listenCanvas"):
-            return
-        doc = Krita.instance().activeDocument()
-        if doc is None:
-            return
-        if doc.width() * doc.height() > 2048 * 2048:
-            return
-        if not any(v["document"] == doc for v in self.connection.linked_images.values()):
-            return
-        self._send_pixels_now(force=False)
+        self._request_send(force=True)
 
     def get_image_data(self):
         if self.connection is None or self.connection.connection is None:
             return
-        logger.info(
-            "get_image_data log: linked_doc=%s inside_docs=%s",
-            self.connection.linked_document,
-            self.connection.linked_document in Krita.instance().documents(),
+        self.connection.send_request(
+            {"type": "GET_IMAGES", "data": ""},
+            on_timeout=lambda: self.central_widget.ConnectionStatus.setText(
+                "Status: Blender busy (GET_IMAGES timeout)"
+            ),
         )
-        try:
-            images = asyncio.run(self.connection.request({"type": "GET_IMAGES"}))
-        except Exception as e:
-            logger.warning("get_image_data failed: %s", e)
-            return
-        if images and "data" in images:
-            self.images_data_signal.emit(images["data"])
 
     def _on_images_data_ui(self, data):
-        self.central_widget.image_search.setText("")
         open_docs = Krita.instance().documents()
+        removed_any = False
         for image_name, img in list(self.connection.linked_images.items()):
             if img["document"] not in open_docs:
                 close_and_unlink_shm(img.get("memoryObject"))
                 del self.connection.linked_images[image_name]
+                removed_any = True
+        if removed_any:
+            self.connection.send_link_state()
+
         doc = Krita.instance().activeDocument()
         if doc is not None and doc.fileName():
-            doc_name = os.path.basename(doc.fileName())
+            doc_norm = os.path.normcase(os.path.normpath(doc.fileName()))
             doc_size = [doc.width(), doc.height()]
             already_linked = any(v["document"] == doc for v in self.connection.linked_images.values())
-            if (
-                not already_linked
-                and doc_name not in self.connection.linked_images
-                and doc_name not in self.connection.manually_unlinked
-            ):
-                match_img = next(
-                    (img for img in data if img.get("name") == doc_name and img.get("size") == doc_size),
-                    None,
-                )
-                if match_img is not None:
-                    link_image(match_img, self.connection)
-        ImageList.instance.refresh_signal.emit(data)
+            if not already_linked:
+                for img in data:
+                    kp = img.get("kra_path")
+                    if not kp:
+                        continue
+                    if (
+                        os.path.normcase(os.path.normpath(kp)) == doc_norm
+                        and img.get("size") == doc_size
+                        and img["name"] not in self.connection.linked_images
+                        and img["name"] not in self.connection.manually_unlinked
+                    ):
+                        link_image(img, self.connection)
+                        break
 
-    def refresh_document(self, doc):
-        root_node = doc.rootNode()
-        if root_node and len(root_node.childNodes()) > 0:
-            root_node.setBlendingMode(root_node.blendingMode())
+        ImageList.instance.update_images_list(data, self.central_widget.image_search.text())
+        self._update_ui_state()
 
-    def _dispatch_pixels(self, depth, size, items_with_names):
-        def write_mem():
-            try:
-                for _name, pixelBytes, mem_obj in items_with_names:
-                    self.connection.write_memory(pixelBytes, mem_obj)
+    def _on_canvas_edited(self, is_paint: bool):
+        if not Settings.getSetting("listenCanvas"):
+            return
+        if self.connection is None or self.connection.connection is None:
+            return
+        delay = 0 if is_paint else 150
+        QTimer.singleShot(delay, self._on_fast_change)
 
-                if self.refresh_time < time.time() - 3:
-                    self.refresh_time = time.time()
-                    self.connection.send_message(
-                        {
-                            "type": "REFRESH",
-                            "depth": depth,
-                            "requestId": 2137,
-                            "data": {
-                                "size": size,
-                                "names": [name for name, _, _ in items_with_names],
-                            },
-                        }
-                    )
-            except Exception as e:
-                logger.error("Error writing/sending pixels: %s\n%s", e, traceback.format_exc())
+    def _on_fast_change(self):
+        doc = Krita.instance().activeDocument()
+        if doc is None or self.connection is None or self.connection.connection is None:
+            return
+        if not any(v["document"] == doc for v in self.connection.linked_images.values()):
+            return
+        try:
+            doc.waitForDone()
+        except Exception:
+            pass
+        self._request_send(force=False)
 
-        Thread(target=write_mem, daemon=True).start()
-
-    def _send_pixels_now(self, force: bool = True):
+    def _poll_safety_net(self):
+        if not Settings.getSetting("listenCanvas"):
+            return
         if self.connection is None or self.connection.connection is None:
             return
         doc = Krita.instance().activeDocument()
         if doc is None:
             return
+        if not any(v["document"] == doc for v in self.connection.linked_images.values()):
+            return
+        self._request_send(force=False)
 
-        dupa_list = [
+    def _on_refresh_ack(self):
+        self._inflight_timeout_timer.stop()
+        self._in_flight = False
+        if self._dirty:
+            force = self._dirty_force
+            self._dirty = False
+            self._dirty_force = False
+            self._request_send(force=force)
+
+    def _on_inflight_timeout(self):
+        self._in_flight = False
+        self.central_widget.ConnectionStatus.setText("Status: Blender busy / sync timeout")
+        if self._dirty:
+            force = self._dirty_force
+            self._dirty = False
+            self._dirty_force = False
+            self._request_send(force=force)
+
+    def _request_send(self, force: bool = False):
+        if self.connection is None or self.connection.connection is None:
+            return
+        if self._in_flight:
+            self._dirty = True
+            self._dirty_force = self._dirty_force or force
+            return
+
+        doc = Krita.instance().activeDocument()
+        if doc is None:
+            return
+
+        linked_items = [
             (key, value)
             for key, value in list(self.connection.linked_images.items())
             if value["document"] == doc
         ]
-        if not dupa_list:
+        if not linked_items:
             return
 
         size = [doc.width(), doc.height()]
-        for key, _value in dupa_list:
+        for key, _value in linked_items:
             blender_image = self.connection.get_image(key)
             if blender_image is None or blender_image["size"] != size:
+                self.central_widget.ConnectionStatus.setText(
+                    f"Status: unlinked {key} (size mismatch)"
+                )
                 self.connection.remove_link(key, manual=False)
                 return
 
-            if self.advancedRefresh == 1:
-                self.refresh_document(doc)
-            elif self.advancedRefresh == 2:
-                doc.refreshProjection()
-
         depth = doc.colorDepth()
-        items = []
-        for key, value in dupa_list:
-            if value["type"] == "layer":
-                pixelBytes = value["layer"].projectionPixelData(0, 0, size[0], size[1])
+        items_to_send = []
+        for key, value in linked_items:
+            if value["type"] == "layer" and value.get("layer") is not None:
+                pixel_bytes = value["layer"].projectionPixelData(0, 0, size[0], size[1])
             else:
-                pixelBytes = doc.pixelData(0, 0, size[0], size[1])
-            raw = pixelBytes.data() if hasattr(pixelBytes, "data") else bytes(pixelBytes)
-            sig = (len(raw), zlib.adler32(raw))
+                pixel_bytes = doc.pixelData(0, 0, size[0], size[1])
+            raw = pixel_bytes.data() if hasattr(pixel_bytes, "data") else bytes(pixel_bytes)
+            sig = (len(raw), zlib.crc32(raw))
             cache_key = (key, id(doc))
             if not force and self._last_sent_checksums.get(cache_key) == sig:
                 continue
             self._last_sent_checksums[cache_key] = sig
-            items.append((key, raw, value["memoryObject"]))
+            items_to_send.append((key, raw, value["memoryObject"]))
 
-        if items:
-            self._dispatch_pixels(depth, size, items)
-
-    def send_pixels(self):
-        if self.connection is None:
+        if not items_to_send:
             return
-        delay = int(self.central_widget.send_delay.value() * 1000)
-        self._schedule_send(delay_ms=delay, force=True)
+
+        for _name, raw, mem_obj in items_to_send:
+            self.connection.write_memory(raw, mem_obj)
+
+        self._in_flight = True
+        self._dirty = False
+        self._dirty_force = False
+        self._inflight_timeout_timer.start()
+        self.connection.send_message(
+            {
+                "type": "REFRESH",
+                "depth": depth,
+                "requestId": -1,
+                "data": {
+                    "size": size,
+                    "names": [name for name, _, _ in items_to_send],
+                },
+            }
+        )
 
     def on_listen_change(self, checked):
-        logger.info("draw Listen changed: %s", checked)
         Settings.setSetting("listenCanvas", checked == 2)
 
-    def on_update_image(self, x):
-        logger.debug("listenCanvas: %s", Settings.getSetting("listenCanvas"))
-        if not Settings.getSetting("listenCanvas"):
-            return
-        if x["paint"]:
-            delay_ms = max(80, int(self.central_widget.send_delay.value() * 1000))
-        else:
-            delay_ms = 250
-        self._schedule_send(delay_ms=delay_ms, force=True)
-
-    def canvasChanged(self, canvas):
-        logger.debug("something Happened on canvas")
-
     def active_view_changed(self):
-        logger.info("active view changed")
-        self.get_image_data()
         self.attach_uv_viewer()
+        win = Krita.instance().activeWindow()
+        if win is not None and win.activeView() is not None:
+            ImageState.instance.attach_to_widget(get_q_view(win.activeView()))
+        self._update_ui_state()
+        self.get_image_data()
 
     def attach_uv_viewer(self):
         active_window = Krita.instance().activeWindow()
@@ -525,61 +524,60 @@ class BlenderKritaLink(DockWidget):
         qv = get_q_view(active_view)
         if qv is None:
             return
-        overlay = qv.findChild(UvOverlay, "UVOVERLAY")
-
-        if overlay is not None:
+        ImageState.instance.attach_to_widget(qv)
+        if qv.findChild(UvOverlay, "UVOVERLAY") is not None:
             return
-
         if active_view.document() is None:
             return
         my_overlay = UvOverlay(active_view)
         my_overlay.show()
 
     def select_uvs(self):
-        uvs = asyncio.run(self.connection.request({"type": "SELECT_UVS"}))
-        logger.debug("select_uvs: %s", format_message(uvs))
+        self.connection.send_request(
+            {"type": "SELECT_UVS", "data": ""},
+            on_timeout=lambda: self.central_widget.ConnectionStatus.setText(
+                "Status: Blender busy (Select UVs timeout)"
+            ),
+        )
 
     def get_uv_overlay(self):
-        asyncio.run(self.connection.request({"type": "GET_UV_OVERLAY"}))
+        self.attach_uv_viewer()
+        self.connection.send_request(
+            {"type": "GET_UV_OVERLAY", "data": ""},
+            on_timeout=lambda: self.central_widget.ConnectionStatus.setText(
+                "Status: Blender busy (UV Refresh timeout)"
+            ),
+        )
 
-    def _handle_uv_response_ui(self, message):
+    def _handle_uv_response_ui(self, data):
         doc = Krita.instance().activeDocument()
         if doc is None:
             return
-        action = Krita.instance().action("select_shapes")
-        width_height = [doc.width(), doc.height()]
-        faces = message["data"]
-        if action is not None:
-            logger.debug("action 'select_shapes' exists, triggering select")
-            for g in faces:
-                for f in g:
-                    f[0] *= width_height[0]
-                    f[1] *= width_height[1]
-            action.setData(faces)
-            action.trigger()
-            action.setData([])
+        faces = decode_uv_payload(data)
+        if not faces:
+            self.central_widget.ConnectionStatus.setText(
+                "Status: no UV faces selected in Blender Edit Mode"
+            )
+            return
+        crisp = bool(Settings.getSetting("crispUVs"))
+        select_uv_faces_in_krita(doc, faces, crisp=crisp)
 
     def uv_to_new_layer(self):
-        krita_instance = Krita.instance()
-        document = krita_instance.activeDocument()
-        if document:
-            new_layer = document.createNode("UV_layer", "paintLayer")
-            document.rootNode().addChildNode(new_layer, None)
-            image = UvOverlay.exportImage(new_layer)
+        document = Krita.instance().activeDocument()
+        if document is None:
+            return
+        new_layer = document.createNode("UV_layer", "paintLayer")
+        document.rootNode().addChildNode(new_layer, None)
+        image = UvOverlay.exportImage()
+        if image is None:
+            return
+        ptr = image.bits()
+        size = image.sizeInBytes() if hasattr(image, "sizeInBytes") else image.byteCount()
+        ptr.setsize(size)
+        raw_bytes = ptr.asstring() if hasattr(ptr, "asstring") else bytes(ptr)
+        new_layer.setPixelData(QByteArray(raw_bytes), 0, 0, document.width(), document.height())
+        document.refreshProjection()
 
-            ptr = image.bits()
-            size = image.sizeInBytes() if hasattr(image, "sizeInBytes") else image.byteCount()
-            ptr.setsize(size)
-            raw_bytes = ptr.asstring() if hasattr(ptr, "asstring") else bytes(ptr)
-            new_layer.setPixelData(
-                QByteArray(raw_bytes), 0, 0, document.width(), document.height()
-            )
-
-            document.refreshProjection()
-
-    def _handle_uv_overlay_ui(self, message):
-        logger.debug("handle_uv_overlay")
-        UvOverlay.set_polygons(message["data"])
-        for ov in UvOverlay.INSTANCES_SET:
-            if not sip.isdeleted(ov):
-                ov.update_stuff()
+    def _handle_uv_overlay_ui(self, data):
+        polygons = decode_uv_payload(data)
+        UvOverlay.set_polygons(polygons)

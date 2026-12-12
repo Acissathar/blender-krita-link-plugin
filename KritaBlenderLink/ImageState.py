@@ -1,105 +1,93 @@
-from krita import Krita, Notifier, QtWidgets
-from .qt_compat import pyqtSignal, QObject, LeftButton
+from krita import Krita, Notifier
+from .qt_compat import (
+    EvKeyRelease,
+    EvMouseButtonRelease,
+    EvTabletRelease,
+    EvTouchEnd,
+    Key_Enter,
+    Key_Return,
+    LeftButton,
+    QObject,
+    QWidget,
+    pyqtSignal,
+    sip,
+)
 from .logger import logger
+
+_CANVAS_CLASSES = ("KisOpenGLCanvas2", "KisQPainterCanvas")
 
 
 class ImageState(QObject):
-    data = {
-        "colorProfile": None,
-        "colorModel": None,
-        "colorDepth": None,
-        "size": [0, 0],
-    }
-
-    onPixelsChange = pyqtSignal(object)
+    onCanvasEdited = pyqtSignal(bool)
     onImageDataChange = pyqtSignal(object)
-    onSRGBColorSpace = pyqtSignal(bool)
     instance = None
 
     def __init__(self) -> None:
         logger.info("init ImageState....")
         super().__init__()
         ImageState.instance = self
-        appNotifier: Notifier = Krita.instance().notifier()
-        appNotifier.setActive(True)
-        appNotifier.windowCreated.connect(self.setup_listening)
-        appNotifier.viewCreated.connect(lambda x: self.check_color_profile())
-        appNotifier.imageCreated.connect(lambda x: self.set_data(self.get_data()))
-        self.onPixelsChange.connect(lambda x: logger.debug("pixels changed"))
-        self.onImageDataChange.connect(lambda x: logger.debug("imagedata changed"))
+        self.data = {}
+        self._actions_hooked = False
+        self._attached_canvases: list[QWidget] = []
+
+        app_notifier: Notifier = Krita.instance().notifier()
+        app_notifier.setActive(True)
+        app_notifier.windowCreated.connect(self.setup_listening)
+        app_notifier.imageCreated.connect(lambda _x: self.set_data(self.get_data()))
 
     def get_data(self):
-        data = {}
         document = Krita.instance().activeDocument()
         if document is None:
-            return data
-        else:
-            data["colorProfile"] = document.colorProfile()
-            data["colorModel"] = document.colorModel()
-            data["colorDepth"] = document.colorDepth()
-            data["size"] = [document.width(), document.height()]
-            return data
+            return {}
+        return {
+            "colorProfile": document.colorProfile(),
+            "colorModel": document.colorModel(),
+            "colorDepth": document.colorDepth(),
+            "size": [document.width(), document.height()],
+        }
 
     def set_data(self, data):
         self.data = data
 
-    def check_color_profile(self):
-        if not Krita.instance().activeDocument():
-            return
-        d = self.get_data()
-        self.instance.onSRGBColorSpace.emit(d["colorProfile"] == "sRGB")
-
-    def compare_data(self, data1, data2):
-        self.check_color_profile()
-        for key, value in data1.items():
-            if key == "size":
-                if value == data2["size"]:
-                    continue
-                else:
-                    return False
-            if key not in data2 or data2[key] != value:
-                return False
-        return len(dir(data1)) == len(dir(data2))
-
     def on_properties_change(self):
-        logger.info("improp change")
-        is_eq = self.compare_data(self.get_data(), self.data)
-        if not is_eq:
-            self.onImageDataChange.emit(self.get_data())
-        self.data = self.get_data()
+        new_data = self.get_data()
+        if new_data != self.data:
+            self.onImageDataChange.emit(new_data)
+        self.data = new_data
 
     def setup_listening(self):
-        QtWidgets.QApplication.instance().installEventFilter(self)
+        if self._actions_hooked:
+            return
+        self._actions_hooked = True
 
-        def history_emit(_):
-            self.data["paint"] = False
-            self.onPixelsChange.emit(self.data)
+        for act_name in ("edit_undo", "edit_redo"):
+            act = Krita.instance().action(act_name)
+            if act is not None:
+                act.triggered.connect(lambda _=False: self.onCanvasEdited.emit(False))
 
-        Krita.instance().action("edit_undo").triggered.connect(history_emit)
-        Krita.instance().action("edit_redo").triggered.connect(history_emit)
+        props_act = Krita.instance().action("image_properties")
+        if props_act is not None:
+            props_act.triggered.connect(self.on_properties_change)
 
-        Krita.instance().action("file_open").triggered.connect(
-            lambda x: self.check_color_profile()
-        )
+    def attach_to_widget(self, q_view: QWidget | None):
+        if q_view is None or sip.isdeleted(q_view):
+            return
+        self._attached_canvases = [w for w in self._attached_canvases if not sip.isdeleted(w)]
+        for child in q_view.findChildren(QWidget):
+            cls_name = child.metaObject().className()
+            if cls_name in _CANVAS_CLASSES and child not in self._attached_canvases:
+                child.installEventFilter(self)
+                self._attached_canvases.append(child)
+                logger.debug("Installed event filter on canvas widget %s", cls_name)
 
-        Krita.instance().action("file_open_recent").triggered.connect(
-            lambda x: self.check_color_profile()
-        )
-
-        Krita.instance().action("image_properties").triggered.connect(
-            self.on_properties_change
-        )
-
-    def eventFilter(self, obj, event): 
-
-        if obj.metaObject().className() == "KisOpenGLCanvas2" or obj.metaObject().className() == "KisQPainterCanvas":
-            if (event.type() == 3):
-                logger.debug("ImageState event filter type=3 button=%s", event.button())
-            if event.type() == 93 or (event.type() == 3 and event.button() == LeftButton) or event.type()== 196:
-                logger.debug("ImageState event filter: obj=%s base=%s", obj, type(obj).__bases__)
-                self.data["paint"] = True
-                self.onPixelsChange.emit(self.data)
-                logger.debug("painted Something on")
+    def eventFilter(self, obj, event):
+        ev_type = event.type()
+        if ev_type == EvTabletRelease or ev_type == EvTouchEnd:
+            self.onCanvasEdited.emit(True)
+        elif ev_type == EvMouseButtonRelease and event.button() == LeftButton:
+            self.onCanvasEdited.emit(True)
+        elif ev_type == EvKeyRelease and event.key() in (Key_Return, Key_Enter):
+            self.onCanvasEdited.emit(True)
         return False
 
 

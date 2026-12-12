@@ -22,15 +22,18 @@ try:
         pyqtSignal,
     )
     from PyQt5.QtGui import (
+        QBrush,
         QColor,
         QImage,
         QPainter,
+        QPainterPath,
         QPen,
         QPolygonF,
         QTransform,
     )
     from PyQt5.QtWidgets import (
         QAbstractScrollArea,
+        QCheckBox,
         QColorDialog,
         QHBoxLayout,
         QLabel,
@@ -62,8 +65,14 @@ try:
     SizeMinimumExpanding = QSizePolicy.MinimumExpanding
     SizeFixed = QSizePolicy.Fixed
     EvMouseButtonPress = QEvent.MouseButtonPress
+    EvMouseButtonRelease = QEvent.MouseButtonRelease
+    EvTabletRelease = QEvent.TabletRelease
+    EvTouchEnd = QEvent.TouchEnd
+    EvKeyRelease = QEvent.KeyRelease
     EvWheel = QEvent.Wheel
     EvResize = QEvent.Resize
+    Key_Return = Qt.Key_Return
+    Key_Enter = Qt.Key_Enter
     LeftButton = Qt.LeftButton
     WA_TransparentForMouseEvents = Qt.WA_TransparentForMouseEvents
     NoFocus = Qt.NoFocus
@@ -71,6 +80,7 @@ try:
     NoPen = Qt.NoPen
     SolidLine = Qt.SolidLine
     Format_ARGB32 = QImage.Format_ARGB32
+    Format_Grayscale8 = QImage.Format_Grayscale8
 
 except (ImportError, ModuleNotFoundError):
     from PyQt6 import QtCore, QtGui, QtWidgets, uic
@@ -90,15 +100,18 @@ except (ImportError, ModuleNotFoundError):
         pyqtSignal,
     )
     from PyQt6.QtGui import (
+        QBrush,
         QColor,
         QImage,
         QPainter,
+        QPainterPath,
         QPen,
         QPolygonF,
         QTransform,
     )
     from PyQt6.QtWidgets import (
         QAbstractScrollArea,
+        QCheckBox,
         QColorDialog,
         QHBoxLayout,
         QLabel,
@@ -127,8 +140,14 @@ except (ImportError, ModuleNotFoundError):
     SizeMinimumExpanding = QSizePolicy.Policy.MinimumExpanding
     SizeFixed = QSizePolicy.Policy.Fixed
     EvMouseButtonPress = QEvent.Type.MouseButtonPress
+    EvMouseButtonRelease = QEvent.Type.MouseButtonRelease
+    EvTabletRelease = QEvent.Type.TabletRelease
+    EvTouchEnd = QEvent.Type.TouchEnd
+    EvKeyRelease = QEvent.Type.KeyRelease
     EvWheel = QEvent.Type.Wheel
     EvResize = QEvent.Type.Resize
+    Key_Return = Qt.Key.Key_Return
+    Key_Enter = Qt.Key.Key_Enter
     LeftButton = Qt.MouseButton.LeftButton
     WA_TransparentForMouseEvents = Qt.WidgetAttribute.WA_TransparentForMouseEvents
     NoFocus = Qt.FocusPolicy.NoFocus
@@ -136,3 +155,4 @@ except (ImportError, ModuleNotFoundError):
     NoPen = Qt.PenStyle.NoPen
     SolidLine = Qt.PenStyle.SolidLine
     Format_ARGB32 = QImage.Format.Format_ARGB32
+    Format_Grayscale8 = QImage.Format.Format_Grayscale8

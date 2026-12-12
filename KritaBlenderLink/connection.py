@@ -1,92 +1,67 @@
-from KritaBlenderLink.settings import Settings
-from krita import Krita
-from threading import Thread, Lock
-from multiprocessing.connection import Client
 from multiprocessing import shared_memory
-import asyncio
+from multiprocessing.connection import Client
+from threading import Lock, Thread
 import traceback
-from .lb import shared_memory_context, check_shared_memory_exists, make_shm_name, close_and_unlink_shm
-from .logger import logger, configure_logger
 
-
-# link_dict = {
-#     "image1":{
-#         "type":"grouplayer"|"layer"|"document",
-#         "document":document,
-#
-#         "memoryObject": shmshit,
-#     },
-#     "image2":{
-#         "type":"grouplayer"|"layer"|"document",
-#         "obj":grouplayer,
-#         "document":document,
-#         "layer":layer,
-#     },
-#     "image3":{
-#         "type":"grouplayer"|"layer"|"document",
-#         "obj":layer,
-#     }
-# }
-
-class MessageListener:
-    def __init__(self, event_type, fn, once=False) -> None:
-        self.event_type = event_type
-        self.fn = fn
-        self.once = once
-        ConnectionManager.listeners.append(self)
-
-    def destroy(self):
-        if self in ConnectionManager.listeners:
-            ConnectionManager.listeners.remove(self)
-
-    def recieve_message(self, message):
-        self.fn(message)
-        if self.once:
-            self.destroy()
+from krita import Krita
+from .lb import close_and_unlink_shm, make_shm_name
+from .logger import configure_logger, logger
+from .qt_compat import QTimer
+from .settings import Settings
 
 
 class ConnectionManager:
     port = 65431
     connection = None
-    shm = None
-    listeners: list[MessageListener] = []
     requestId = 0
-    linked_document = None
-    linked_image = None
     images = []
     linked_images = {}
 
-    def __init__(self) -> None:
+    def __init__(self, on_message_cb=None) -> None:
         self._send_lock = Lock()
+        self._pending_lock = Lock()
+        self._pending_requests = {}
+        self.on_message_cb = on_message_cb
         self.on_disconnect = None
         self.on_link_created = None
+        self.on_link_changed = None
         self.manually_unlinked = set()
         if Settings.getSetting("port") is not None:
-            ConnectionManager.port = Settings.getSetting("port") 
-        configure_logger(ConnectionManager.port)
-        MessageListener("GET_IMAGES", lambda message: self.set_images(message["data"]))
+            ConnectionManager.port = Settings.getSetting("port")
+        configure_logger(Settings.getSetting("logLevel") or "WARNING")
 
     def set_images(self, images):
         self.images = images
-
-    def change_adress(self, adr):
-        self.port = adr
-        configure_logger(adr)
 
     def _cleanup_linked_shm(self):
         for img in self.linked_images.values():
             close_and_unlink_shm(img.get("memoryObject"))
             img["memoryObject"] = None
 
+    def _cancel_all_pending(self):
+        with self._pending_lock:
+            pending = list(self._pending_requests.values())
+            self._pending_requests.clear()
+        for _on_reply, on_timeout, timer in pending:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+            if on_timeout is not None:
+                try:
+                    on_timeout()
+                except Exception:
+                    pass
+
     def connect(self, on_connect, on_disconnect):
         self.on_disconnect = on_disconnect
-        self.manually_unlinked.clear()
         if self.connection:
             return
-        else:
-            logger.debug("connection instance status: %s", self.connection)
+        self.manually_unlinked.clear()
         logger.info("connecting to port: %s", self.port)
-        configure_logger(self.port)
+        configure_logger(Settings.getSetting("logLevel") or "WARNING")
+
         def thread():
             try:
                 with Client(("localhost", self.port), authkey=b"2137") as connection:
@@ -97,8 +72,7 @@ class ConnectionManager:
                         try:
                             if self.connection is None or self.connection.closed:
                                 break
-                            message_available = self.connection.poll(0.5)
-                            if not message_available:
+                            if not self.connection.poll(0.5):
                                 continue
                             if self.connection is None or self.connection.closed:
                                 break
@@ -106,28 +80,28 @@ class ConnectionManager:
                             if message == "close":
                                 logger.info("closing connection message received")
                                 break
-                            if isinstance(message, dict) and "imageData" not in message:
-                                logger.debug("received message: %s", format_message(message))
-                            self.emit_message(message)
+                            if self.on_message_cb is not None:
+                                self.on_message_cb(message)
+                        except (EOFError, OSError):
+                            break
                         except Exception as e:
                             logger.error("Error on receiving messages: %s\n%s", e, traceback.format_exc())
                             break
             except Exception as conn_err:
-                logger.error("Failed to establish connection to Blender on port %s: %s", self.port, conn_err)
+                logger.info("Failed to connect to Blender on port %s: %s", self.port, conn_err)
             finally:
                 self.connection = None
                 self._cleanup_linked_shm()
                 self.linked_images = {}
                 on_disconnect()
 
-        t1 = Thread(target=thread, daemon=True)
-        t1.start()
+        Thread(target=thread, daemon=True).start()
 
     def disconnect(self):
-        """gets called when user closes connection"""
         self._cleanup_linked_shm()
         self.linked_images = {}
         self.manually_unlinked.clear()
+        self._cancel_all_pending()
         if self.connection:
             try:
                 self.connection.close()
@@ -139,17 +113,7 @@ class ConnectionManager:
         else:
             logger.warning("there is no connection to disconnect")
 
-    def emit_message(self, message):
-        """emits a message to all listeners inside this object"""
-        if isinstance(message, dict) and "type" in message and "data" in message:
-            logger.debug("emitting message: listeners=%s msg=%s", ConnectionManager.listeners, format_message(message))
-            event_type = message["type"]
-            for listener in list(ConnectionManager.listeners):
-                if listener.event_type == event_type:
-                    listener.recieve_message(message=message)
-
     def resize_memory(self, canvas_bytes_len: int, image_name: str):
-        logger.debug("unlink memory for %s", image_name)
         linked_image = self.linked_images[image_name]
         close_and_unlink_shm(linked_image.get("memoryObject"))
         linked_image["memoryObject"] = None
@@ -161,7 +125,7 @@ class ConnectionManager:
             )
             logger.info("shared memory created: %s", name)
         except Exception as e:
-            logger.debug("shared memory creation failed (file might exist), attempting attach: %s", e)
+            logger.debug("shared memory creation failed, attempting attach: %s", e)
             linked_image["memoryObject"] = shared_memory.SharedMemory(
                 name=name, create=False, size=canvas_bytes_len
             )
@@ -173,8 +137,17 @@ class ConnectionManager:
             else:
                 logger.warning("no connection available to send message")
 
+    def send_link_state(self):
+        if self.connection and not self.connection.closed:
+            self.send_message(
+                {
+                    "type": "LINK_STATE",
+                    "requestId": -1,
+                    "data": list(self.linked_images.keys()),
+                }
+            )
+
     def write_memory(self, bts, shm):
-        logger.debug("write_memory: shm=%s, size=%s", shm, len(bts))
         if shm is None:
             logger.warning("no memory object to write into")
             return
@@ -186,207 +159,206 @@ class ConnectionManager:
         if image_name in self.linked_images:
             close_and_unlink_shm(self.linked_images[image_name].get("memoryObject"))
             del self.linked_images[image_name]
+        self.send_link_state()
+        if self.on_link_changed is not None:
+            self.on_link_changed()
         if self.connection:
-            asyncio.run(self.request({"data": "", "type": "GET_IMAGES"}))
+            self.send_request({"data": "", "type": "GET_IMAGES"})
 
     def get_image(self, image_name: str):
         return next((x for x in self.images if x["name"] == image_name), None)
 
-    async def request(self, payload):
-        if self.connection:
-            event_loop = asyncio.get_event_loop()
-            future = event_loop.create_future()
-            requestId = ConnectionManager.requestId
-            payload["requestId"] = requestId
-            ConnectionManager.requestId += 1
+    def send_request(self, payload, on_reply=None, on_timeout=None, timeout_ms: int = 3000):
+        if not self.connection or self.connection.closed:
+            if on_timeout is not None:
+                on_timeout()
+            return None
 
-            async def task():
-                def on_nop(msg):
-                    if msg.get("requestId") == requestId:
-                        logger.debug("future cancelled: request nop response received")
-                        event_loop.call_soon_threadsafe(
-                            lambda: not future.done() and future.cancel()
-                        )
+        req_id = ConnectionManager.requestId
+        ConnectionManager.requestId += 1
+        msg_payload = dict(payload)
+        msg_payload["requestId"] = req_id
 
-                def on_success(msg):
-                    if msg.get("requestId") != requestId:
-                        return
-                    logger.debug("future success: request response received")
-                    event_loop.call_soon_threadsafe(
-                        lambda m=msg: not future.done() and future.set_result(m)
-                    )
+        timer = QTimer()
+        timer.setSingleShot(True)
 
-                failure_listener = MessageListener("nop", on_nop)
-                success_listener = MessageListener(payload["type"], on_success)
-                future.add_done_callback(
-                    lambda fut: (failure_listener.destroy(), success_listener.destroy())
-                )
-                self.send_message(payload)
-                logger.debug("request message sent: waiting for response")
+        def _on_timeout():
+            with self._pending_lock:
+                entry = self._pending_requests.pop(req_id, None)
+            timer.deleteLater()
+            if entry is not None and on_timeout is not None:
+                on_timeout()
 
-            await asyncio.create_task(task())
-            res = await asyncio.wait_for(future, 3.0)
-            logger.debug("request/response complete")
-            return res
-        return None
+        timer.timeout.connect(_on_timeout)
+        with self._pending_lock:
+            self._pending_requests[req_id] = (on_reply, on_timeout, timer)
+        timer.start(timeout_ms)
+        self.send_message(msg_payload)
+        return req_id
+
+    def resolve_reply(self, message: dict):
+        if message.get("type") == "GET_IMAGES" and "data" in message:
+            self.set_images(message["data"])
+
+        req_id = message.get("requestId")
+        if req_id is None or req_id < 0:
+            return
+        with self._pending_lock:
+            entry = self._pending_requests.pop(req_id, None)
+        if entry is None:
+            return
+        on_reply, on_timeout, timer = entry
+        timer.stop()
+        timer.deleteLater()
+        if message.get("type") == "nop":
+            if on_timeout is not None:
+                on_timeout()
+        elif on_reply is not None:
+            on_reply(message)
 
 
-# on link function, here the shm is created
-def link_image(image, conn_manager: ConnectionManager): 
+def link_image(image, conn_manager: ConnectionManager):
     doc = Krita.instance().activeDocument()
-    depth = int(doc.colorDepth()[1:]) // 2
-    size = [doc.width(), doc.height()]
-    conn_manager.manually_unlinked.discard(image["name"])
-    conn_manager.linked_images[image["name"]] = {
-        "type":"document",
-        "document":doc,
-        "memoryObject":None
-    }
-    logger.info(
-        "linking image size=%s memsize=%s depth=%s colorDepth=%s image=%s",
-        size,
-        size[0] * size[1] * depth,
-        depth,
-        doc.colorDepth()[1:],
-        image,
-    )
-    logger.info("resizing memory for linked image")
-    conn_manager.resize_memory(size[0] * size[1] * depth,image["name"])
-
-    asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
-    if conn_manager.on_link_created is not None:
-        conn_manager.on_link_created(image["name"])
-
-
-def link_layer(image, conn_manager: ConnectionManager): 
-    doc = Krita.instance().activeDocument()
-    depth = int(doc.colorDepth()[1:]) // 2
-    size = [doc.width(), doc.height()]
-    logger.info("linking active layer: %s", doc.activeNode().name() if doc.activeNode() else "None")
-
-    conn_manager.manually_unlinked.discard(image["name"])
-    conn_manager.linked_images[image["name"]] = {
-        "type":"layer",
-        "document":doc,
-        "layer":doc.activeNode(),
-        "memoryObject":None
-    }
-    conn_manager.resize_memory(size[0] * size[1] * depth,image["name"])
-    asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
-    if conn_manager.on_link_created is not None:
-        conn_manager.on_link_created(image["name"])
-
-
-def refresh_document(doc):  # TODO: duplicated code, move somewhere else
-    root_node = doc.rootNode()
-    if root_node and len(root_node.childNodes()) > 0:
-        test_layer = doc.createNode("DELME", "paintLayer")
-        root_node.addChildNode(test_layer, root_node.childNodes()[0])
-        test_layer.remove()
-
-
-def blender_image_as_new_layer(image_object, conn_manager):
-    depth = Krita.instance().activeDocument().colorDepth()
-    images = asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))[
-        "data"
-    ]
-    pixel_size = 0
-    match depth:
-        case "F32":
-            pixel_size = 4
-        case "F16":
-            pixel_size = 2
-        case "U16":
-            pixel_size = 2
-        case "U8":
-            pixel_size = 1
-    image = None
-    for i in images:
-        if i["name"] == image_object["name"]:
-            image = i
-    if not image:
+    if doc is None:
         return
-    logger.info(
-        "creating new layer from blender: size=%sx%s pixel_size=%s total_bytes=%s",
-        image_object["size"][0],
-        image_object["size"][1],
-        pixel_size,
-        image_object["size"][0] * image_object["size"][1] * pixel_size * 4,
-    )
-    with shared_memory_context(
-        name="blender-krita"+str(ConnectionManager.port),
-        destroy=True,
-        size=image_object["size"][0] * image_object["size"][1] * pixel_size * 4,
-        create=True,
-    ) as new_shm:
-        asyncio.run(
-            conn_manager.request(
-                {
-                    "data": {"image": image_object, "depth": depth},
-                    "type": "IMAGE_TO_LAYER",
-                }
-            )
-        )
-        krita_instance = Krita.instance()
-        document = krita_instance.activeDocument()
-        if document:
-            new_layer = document.createNode(
-                image["name"] + "__from_blender", "paintLayer"
-            )
-            document.rootNode().addChildNode(new_layer, None)
-            new_layer.setPixelData(
-                new_shm.buf.tobytes(), 0, 0, image["size"][0], image["size"][1]
-            )
-            refresh_document(document)
+    depth = int(doc.colorDepth()[1:]) // 2
+    size = [doc.width(), doc.height()]
+    conn_manager.manually_unlinked.discard(image["name"])
+    conn_manager.linked_images[image["name"]] = {
+        "type": "document",
+        "document": doc,
+        "memoryObject": None,
+    }
+    conn_manager.resize_memory(size[0] * size[1] * depth, image["name"])
+    conn_manager.send_link_state()
+    if conn_manager.on_link_changed is not None:
+        conn_manager.on_link_changed()
+    conn_manager.send_request({"data": "", "type": "GET_IMAGES"})
+    if conn_manager.on_link_created is not None:
+        conn_manager.on_link_created(image["name"])
 
-def open_as_new_document(image, conn_manager: ConnectionManager, link:bool = False):
-    x,y = image["size"]
-    newDocument = Krita.instance().createDocument(x, y, image["name"], "RGBA", "U8", "", 300.0)
-    bckg = newDocument.nodeByName("Background")
+
+def link_layer(image, conn_manager: ConnectionManager):
+    doc = Krita.instance().activeDocument()
+    if doc is None or doc.activeNode() is None:
+        return
+    depth = int(doc.colorDepth()[1:]) // 2
+    size = [doc.width(), doc.height()]
+    conn_manager.manually_unlinked.discard(image["name"])
+    conn_manager.linked_images[image["name"]] = {
+        "type": "layer",
+        "document": doc,
+        "layer": doc.activeNode(),
+        "memoryObject": None,
+    }
+    conn_manager.resize_memory(size[0] * size[1] * depth, image["name"])
+    conn_manager.send_link_state()
+    if conn_manager.on_link_changed is not None:
+        conn_manager.on_link_changed()
+    conn_manager.send_request({"data": "", "type": "GET_IMAGES"})
+    if conn_manager.on_link_created is not None:
+        conn_manager.on_link_created(image["name"])
+
+
+def blender_image_as_new_layer(image_object, conn_manager: ConnectionManager, on_done=None, on_error=None):
+    doc = Krita.instance().activeDocument()
+    if doc is None:
+        if on_error is not None:
+            on_error("No active Krita document")
+        return
+
+    depth = doc.colorDepth()
+    pixel_size = {"F32": 4, "F16": 2, "U16": 2, "U8": 1}.get(depth, 1)
+    w, h = image_object["size"]
+    if w <= 0 or h <= 0:
+        if on_error is not None:
+            on_error("Blender image has zero size")
+        return
+
+    shm_name = "blender-krita" + str(ConnectionManager.port)
+    try:
+        shm = shared_memory.SharedMemory(name=shm_name, create=True, size=w * h * pixel_size * 4)
+    except Exception as e:
+        logger.error("Failed allocating shared memory %s: %s", shm_name, e)
+        if on_error is not None:
+            on_error("Shared memory busy")
+        return
+
+    def _on_reply(_msg):
+        try:
+            active_doc = Krita.instance().activeDocument()
+            if active_doc is not None:
+                new_layer = active_doc.createNode(image_object["name"] + "__from_blender", "paintLayer")
+                active_doc.rootNode().addChildNode(new_layer, None)
+                new_layer.setPixelData(shm.buf.tobytes(), 0, 0, w, h)
+                active_doc.refreshProjection()
+        finally:
+            close_and_unlink_shm(shm)
+        if on_done is not None:
+            on_done()
+
+    def _on_timeout():
+        close_and_unlink_shm(shm)
+        if on_error is not None:
+            on_error("Blender timed out exporting image")
+
+    conn_manager.send_request(
+        {
+            "type": "IMAGE_TO_LAYER",
+            "data": {"image": image_object, "depth": depth},
+        },
+        on_reply=_on_reply,
+        on_timeout=_on_timeout,
+    )
+
+
+def open_as_new_document(image, conn_manager: ConnectionManager, link: bool = False, on_done=None, on_error=None):
+    x, y = image["size"]
+    if x <= 0 or y <= 0:
+        if on_error is not None:
+            on_error("Blender image has zero size")
+        return
+    new_doc = Krita.instance().createDocument(x, y, image["name"], "RGBA", "U8", "", 300.0)
+    bckg = new_doc.nodeByName("Background")
     if bckg is not None:
         bckg.remove()
-    Krita.instance().activeWindow().addView(newDocument)
-    blender_image_as_new_layer(image,conn_manager)
-    if link: 
-        asyncio.run(conn_manager.request({"type": "GET_UV_OVERLAY"}))
-        link_image(image,conn_manager)  
-        
+    active_win = Krita.instance().activeWindow()
+    if active_win is not None:
+        active_win.addView(new_doc)
+
+    def _after_layer():
+        if link:
+            conn_manager.send_request({"type": "GET_UV_OVERLAY"})
+            link_image(image, conn_manager)
+        if on_done is not None:
+            on_done()
+
+    blender_image_as_new_layer(image, conn_manager, on_done=_after_layer, on_error=on_error)
+
 
 def change_memory(conn_manager: ConnectionManager):
-    """function to resize memory if image data is changed"""
+    """Resize shared memory when document size or bit depth changes."""
+    if not conn_manager.connection:
+        return
     for image_name, link_object in list(conn_manager.linked_images.items()):
-        logger.debug("change memory check")
         doc = link_object["document"]
         size = [doc.width(), doc.height()]
         depth = int(doc.colorDepth()[1:]) // 2
         active_image = conn_manager.get_image(image_name)
-        if not conn_manager.connection:
-            return
-        elif active_image is None or active_image["size"] != size:
-            asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
+        if active_image is None or active_image["size"] != size:
+            conn_manager.remove_link(image_name, manual=False)
+            continue
+        conn_manager.resize_memory(size[0] * size[1] * depth, image_name)
+    conn_manager.send_request({"data": "", "type": "GET_IMAGES"})
 
-        if image_name not in conn_manager.linked_images.keys():
-            return
-
-        logger.info(
-            "resizing active linked image dimensions changed: size=%s depth=%s colorDepth=%s",
-            size,
-            depth,
-            doc.colorDepth()[1:],
-        )
-        conn_manager.resize_memory(size[0] * size[1] * depth,image_name)
-    asyncio.run(conn_manager.request({"data": "", "type": "GET_IMAGES"}))
 
 def format_message(msg: object):
-    """function that removes data if "noshow" flag is present, useful for not clogging terminal"""
     if msg is None:
         return {}
-    if hasattr(msg, "noshow") or "noshow" in msg:
+    if isinstance(msg, dict) and "noshow" in msg:
         return {
-            "type": msg["type"],
-            "requestId": msg["requestId"],
+            "type": msg.get("type"),
+            "requestId": msg.get("requestId"),
             "formattedMessage": True,
         }
-    else:
-        msg["formattedMessage"] = True
-        return msg
+    return msg

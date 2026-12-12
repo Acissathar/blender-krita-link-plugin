@@ -1,8 +1,9 @@
-import hashlib
-import time
-from .qt_compat import QObject, QTimer, EvMouseButtonPress, EvWheel
-from multiprocessing import shared_memory
+from array import array
 from contextlib import contextmanager
+import hashlib
+from multiprocessing import shared_memory
+
+from .qt_compat import EvMouseButtonPress, EvWheel, QObject
 from .logger import logger
 
 
@@ -24,47 +25,29 @@ def close_and_unlink_shm(shm):
         pass
 
 
-class Debouncer:
-    def __init__(self, fn, time, non_debounced=lambda: None) -> None:
-        self.fn = fn
-        self.time = time
-        self.last_time = 0
-        self.finished = True
-        self._pending = False
-        self._timer_scheduled = False
-        self.non_debounced = non_debounced
-
-    def _run(self):
-        self._timer_scheduled = False
-        self._pending = False
-        if not self.finished:
-            self._pending = True
-            return
-        try:
-            self.finished = False
-            self.last_time = time.time()
-            self.fn()
-        finally:
-            self.finished = True
-            logger.debug("Debouncer execute finished: time=%s", self.last_time)
-            if self._pending and not self._timer_scheduled:
-                self._schedule_trailing()
-
-    def _schedule_trailing(self):
-        self._timer_scheduled = True
-        delay_ms = max(1, int(self.time * 1000))
-        QTimer.singleShot(delay_ms, self._run)
-
-    def cal(self):
-        time_now = time.time()
-        logger.debug("Debouncer.cal called: time_now=%s", time_now)
-        self.non_debounced()
-        if time_now - self.last_time > self.time and self.finished and not self._timer_scheduled:
-            self._run()
-        else:
-            self._pending = True
-            if not self._timer_scheduled:
-                self._schedule_trailing()
+def decode_uv_payload(data) -> list[list[tuple[float, float]]]:
+    if isinstance(data, dict) and data.get("format") == "numpy_uv_v1":
+        uvs_raw = data.get("uvs") or b""
+        counts_raw = data.get("counts") or b""
+        if not uvs_raw or not counts_raw:
+            return []
+        uvs = array("f")
+        uvs.frombytes(uvs_raw)
+        counts = array("i")
+        counts.frombytes(counts_raw)
+        polys = []
+        idx = 0
+        total_uvs = len(uvs)
+        for n in counts:
+            end = idx + n * 2
+            if n <= 0 or end > total_uvs:
+                break
+            polys.append([(uvs[i], uvs[i + 1]) for i in range(idx, end, 2)])
+            idx = end
+        return polys
+    if isinstance(data, list):
+        return [[(float(p[0]), float(p[1])) for p in poly] for poly in data]
+    return []
 
 
 class ColorButtonFilter(QObject):
@@ -106,12 +89,3 @@ def shared_memory_context(name: str, size: int | None, destroy: bool, create: bo
                     shm.unlink()
                 except FileNotFoundError:
                     pass
-
-
-def check_shared_memory_exists(name):
-    try:
-        shm = shared_memory.SharedMemory(name=name)
-        shm.close()
-        return True
-    except FileNotFoundError:
-        return False

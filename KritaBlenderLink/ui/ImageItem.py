@@ -1,104 +1,99 @@
-from time import sleep
 from ..qt_compat import (
-    QWidget,
-    QSizePolicy,
     QHBoxLayout,
-    QSpacerItem,
     QLabel,
     QMenu,
-    SizePreferred,
+    QSizePolicy,
+    QSpacerItem,
+    QWidget,
     SizeExpanding,
+    SizeFixed,
     SizeMinimum,
     SizeMinimumExpanding,
-    SizeFixed,
+    SizePreferred,
 )
 from krita import Krita
-from KritaBlenderLink.connection import ConnectionManager, blender_image_as_new_layer, open_as_new_document, link_image, link_layer
+from KritaBlenderLink.connection import (
+    ConnectionManager,
+    blender_image_as_new_layer,
+    link_image,
+    link_layer,
+    open_as_new_document,
+)
 from ..logger import logger
 
+
 class ImageItem(QWidget):
-    def __init__(self, image,conn_manager: ConnectionManager, parent=None):
+    def __init__(self, image, conn_manager: ConnectionManager, parent=None):
         super().__init__(parent)
         self.image = image
         self.conn_manager = conn_manager
         height = 0
         width = 0
-        dir(Krita)
-        if (
-            hasattr(Krita, "instance")
-            and Krita.instance()
-            and Krita.instance().activeDocument()
-        ):
-            document = Krita.instance().activeDocument()
-            height = document.height()
-            width = document.width()
+        active_doc = None
+        if hasattr(Krita, "instance") and Krita.instance():
+            active_doc = Krita.instance().activeDocument()
+            if active_doc is not None:
+                height = active_doc.height()
+                width = active_doc.width()
 
         self.setObjectName("ListItem")
         sizePolicy1 = QSizePolicy(SizePreferred, SizePreferred)
-        sizePolicy1.setHorizontalStretch(0)
-        sizePolicy1.setVerticalStretch(0)
-        sizePolicy1.setHeightForWidth(self.sizePolicy().hasHeightForWidth())
         self.setSizePolicy(sizePolicy1)
         self.horizontalLayout_2 = QHBoxLayout(self)
-        self.horizontalLayout_2.setObjectName("horizontalLayout_2")
         self.horizontalLayout_2.setContentsMargins(0, 0, 0, 0)
-        self.label_9 = QLabel(text=image["name"], parent=self)
+
+        display_name = image["name"]
+        link_entry = self.conn_manager.linked_images.get(image["name"])
+        if link_entry is not None:
+            if link_entry["type"] == "layer" and link_entry.get("layer") is not None:
+                display_name = f"{image['name']} [Layer: {link_entry['layer'].name()}]"
+            else:
+                display_name = f"{image['name']} [Doc]"
+
+        self.label_9 = QLabel(text=display_name, parent=self)
         self.label_9.setObjectName("label_9")
-        if image["name"] in self.conn_manager.linked_images.keys():
-            if self.conn_manager.linked_images[image["name"]]["document"] == Krita.instance().activeDocument(): 
+        self.image_size = image["size"]
+
+        if link_entry is not None:
+            if link_entry["document"] == active_doc:
                 self.label_9.setStyleSheet("font-weight: bold; color: green;")
             else:
-                self.label_9.setStyleSheet("font-weight: bold; color: #003300;")
-        self.image_size = image["size"]
-        if not (self.image_size[0] == width and self.image_size[1] == height):
-            self.label_9.setStyleSheet("color: red;")
+                self.label_9.setStyleSheet("font-weight: bold; color: #3a7d3a;")
+        elif not (self.image_size[0] == width and self.image_size[1] == height):
+            self.label_9.setStyleSheet("color: #cc4444;")
 
         self.horizontalLayout_2.addWidget(self.label_9)
-        size_label = str(image["size"][0]) + "x" + str(image["size"][1])
+        size_label = f"{image['size'][0]}x{image['size'][1]}"
         self.label_size = QLabel(text=size_label, parent=self)
         self.label_size.setObjectName("label_size")
 
-        self.horizontalSpacer_2 = QSpacerItem(
-            40, 10, SizeExpanding, SizeMinimum
-        )
-
+        self.horizontalSpacer_2 = QSpacerItem(40, 10, SizeExpanding, SizeMinimum)
         self.horizontalLayout_2.addItem(self.horizontalSpacer_2)
-
         self.horizontalLayout_2.addWidget(self.label_size)
 
-        sizePolicy2 = QSizePolicy(SizeMinimumExpanding, SizeFixed)
-        sizePolicy2.setHorizontalStretch(0)
-        sizePolicy2.setVerticalStretch(0)
+        self.setSizePolicy(QSizePolicy(SizeMinimumExpanding, SizeFixed))
         self.setLayout(self.horizontalLayout_2)
 
     def contextMenuEvent(self, event):
         cmenu = QMenu(self)
-
         cmenu.addSection(self.image["name"])
-        
+
         openAct = cmenu.addAction("Blender image to new Layer")
         linkImageAct = cmenu.addAction("Link image")
-        linkLayer = cmenu.addAction("Link Layer/Group Layer")
+        linkLayerAct = cmenu.addAction("Link Layer/Group Layer")
         unlinkImageAct = cmenu.addAction("Unlink image")
         openAsNewDocumentLinkAct = cmenu.addAction("Open in new document and link")
         openAsNewDocumentAct = cmenu.addAction("Open in new document")
 
-        
-        if unlinkImageAct is None or linkImageAct is None or linkLayer is None:
-            return
         is_linked = self.image["name"] in self.conn_manager.linked_images
         unlinkImageAct.setDisabled(not is_linked)
         linkImageAct.setDisabled(is_linked)
-        linkLayer.setDisabled(is_linked)
+        linkLayerAct.setDisabled(is_linked)
 
         width = 0
         height = 0
         has_doc = False
-        if (
-            hasattr(Krita, "instance")
-            and Krita.instance()
-            and Krita.instance().activeDocument()
-        ):
+        if hasattr(Krita, "instance") and Krita.instance() and Krita.instance().activeDocument():
             document = Krita.instance().activeDocument()
             height = document.height()
             width = document.width()
@@ -108,47 +103,34 @@ class ImageItem(QWidget):
             openAct.setDisabled(True)
         if not has_doc or not (self.image_size[0] == width and self.image_size[1] == height):
             linkImageAct.setDisabled(True)
-            linkLayer.setDisabled(True)
-        
+            linkLayerAct.setDisabled(True)
+
         action = cmenu.exec(self.mapToGlobal(event.pos()))
-        logger.debug("ImageItem context menu action selected: %s", action.text() if action else "None")
         if action == linkImageAct:
-            logger.info("link selected")
-            link_image(self.image,self.conn_manager) 
-        elif action == linkLayer:
-            logger.info("linking layer")
-            link_layer(self.image,self.conn_manager)
+            link_image(self.image, self.conn_manager)
+        elif action == linkLayerAct:
+            link_layer(self.image, self.conn_manager)
         elif action == unlinkImageAct:
-            logger.info("unlinking image")
-            self.conn_manager.remove_link(self.image["name"])
+            self.conn_manager.remove_link(self.image["name"], manual=True)
         elif action == openAct:
-            logger.info("from blender to krita selected")
-            blender_image_as_new_layer(self.image,self.conn_manager)
+            blender_image_as_new_layer(self.image, self.conn_manager)
         elif action == openAsNewDocumentAct:
-            open_as_new_document(self.image,self.conn_manager)
-            logger.info("Open as new document triggered") 
+            open_as_new_document(self.image, self.conn_manager, link=False)
         elif action == openAsNewDocumentLinkAct:
-            open_as_new_document(self.image,self.conn_manager,True)
-            logger.info("Open as new document and link triggered")
+            open_as_new_document(self.image, self.conn_manager, link=True)
 
-    def mouseDoubleClickEvent(self, a0 )-> None: 
-        if (
-            hasattr(Krita, "instance")
-            and Krita.instance()
-            and Krita.instance().activeDocument()
-        ):
-            document = Krita.instance().activeDocument()
-            height = document.height()
-            width = document.width()
-        else:
-            open_as_new_document(self.image, self.conn_manager, True)
+    def mouseDoubleClickEvent(self, a0) -> None:
+        if self.image["name"] in self.conn_manager.linked_images:
             return
-        if self.image["name"] in  self.conn_manager.linked_images:
-            self.conn_manager.remove_link(self.image["name"])
-        elif not (self.image_size[0] == width and self.image_size[1] == height):
-            sleep(0.1)
-            open_as_new_document(self.image,self.conn_manager,True)
+        active_doc = (
+            Krita.instance().activeDocument()
+            if hasattr(Krita, "instance") and Krita.instance()
+            else None
+        )
+        if active_doc is not None and (
+            self.image_size[0] == active_doc.width()
+            and self.image_size[1] == active_doc.height()
+        ):
+            link_image(self.image, self.conn_manager)
         else:
-            link_image(self.image,self.conn_manager) 
-        # return super().mouseDoubleClickEvent(a0)
-
+            open_as_new_document(self.image, self.conn_manager, link=True)
