@@ -34,7 +34,10 @@ function Set-DirectoryJunction {
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             [System.IO.Directory]::Delete($LinkPath)
         } else {
-            Remove-Item -LiteralPath $LinkPath -Recurse -Force
+            $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+            $backup = $LinkPath + ".bak." + $stamp
+            Move-Item -LiteralPath $LinkPath -Destination $backup -Force
+            Write-Output "Backed up existing folder: $LinkPath -> $backup"
         }
     }
 
@@ -67,17 +70,24 @@ function Resolve-BlenderVersion {
 function Find-BlenderExe {
     param([string]$Version)
 
+    $candidates = @(
+        ("C:\Program Files\Blender Foundation\Blender " + $Version + "\blender.exe"),
+        "C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe"
+    )
     $cmd = Get-Command blender -ErrorAction SilentlyContinue
     if ($cmd) {
-        return $cmd.Source
+        $candidates += $cmd.Source
     }
 
-    $candidates = @(
-        "C:\Program Files (x86)\Steam\steamapps\common\Blender\blender.exe",
-        ("C:\Program Files\Blender Foundation\Blender " + $Version + "\blender.exe")
-    )
     foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) {
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            continue
+        }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $verOut = & $candidate --version 2>&1
+        $ErrorActionPreference = $prevEap
+        if ($LASTEXITCODE -eq 0 -and (($verOut -join " ") -match ("Blender\s+" + [regex]::Escape($Version) + "(\.|\s|$)"))) {
             return $candidate
         }
     }
@@ -130,10 +140,14 @@ function Enable-BlenderAddon {
           "bpy.ops.wm.save_userpref() if not already else None; " +
           "print('BKL_STATUS=' + ('already_enabled' if already else 'enabled'))"
 
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     $output = & $BlenderExe --background --python-expr $py 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($exitCode -ne 0) {
         $output | ForEach-Object { Write-Host $_ }
-        throw "Blender addon enable failed with exit code $LASTEXITCODE"
+        throw "Blender addon enable failed with exit code $exitCode"
     }
 
     $statusLine = $output | Where-Object { $_ -match '^BKL_STATUS=' } | Select-Object -Last 1
