@@ -1,15 +1,23 @@
-from multiprocessing.connection import Connection, Listener, Client
-from threading import Thread, Event, Lock
-from multiprocessing import shared_memory
+from contextlib import contextmanager
 import hashlib
+from multiprocessing import shared_memory
+from multiprocessing.connection import Client, Connection, Listener
+import queue
+from threading import Event, Lock, Thread
+import traceback
+
 import bpy
 import numpy as np
-import traceback
-from .image_manager import ImageManager
-from .uv_extractor import getUvOverlay
-from pprint import pprint
-from contextlib import contextmanager
-from .logger import logger, configure_logger
+
+from .image_manager import ImageManager, convert_pixels_from_krita, redraw_blender_areas
+from .kra_loader import resolve_kra_path
+from .logger import configure_logger, logger
+from .uv_extractor import extract_uv_data
+
+
+MAIN_QUEUE: queue.Queue = queue.Queue()
+PENDING_FRAMES_LOCK = Lock()
+PENDING_FRAMES: dict[str, tuple[int, int, np.ndarray]] = {}
 
 
 def make_shm_name(port: int, image_name: str) -> str:
@@ -17,26 +25,48 @@ def make_shm_name(port: int, image_name: str) -> str:
     return f"krita-blender-{port}-{digest}"
 
 
-def run_on_main_thread(fn, timeout: float = 5.0):
+def enqueue_main_thread(fn, timeout: float = 4.0):
     done = Event()
-    result = [None]
-    error = [None]
-
-    def _wrapper():
-        try:
-            result[0] = fn()
-        except Exception as e:
-            error[0] = e
-        finally:
-            done.set()
-        return None
-
-    bpy.app.timers.register(_wrapper, first_interval=0.0)
+    box = [None, None]
+    MAIN_QUEUE.put((fn, done, box))
     if not done.wait(timeout):
         raise TimeoutError("Timed out waiting for Blender main thread")
-    if error[0] is not None:
-        raise error[0]
-    return result[0]
+    if box[1] is not None:
+        raise box[1]
+    return box[0]
+
+
+def pump_main_thread():
+    while True:
+        try:
+            fn, done, box = MAIN_QUEUE.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            box[0] = fn()
+        except Exception as e:
+            box[1] = e
+        finally:
+            done.set()
+
+    frames = None
+    with PENDING_FRAMES_LOCK:
+        if PENDING_FRAMES:
+            frames = dict(PENDING_FRAMES)
+            PENDING_FRAMES.clear()
+
+    if frames and ImageManager.INSTANCE is not None:
+        for image_name, (width, height, float_pixels) in frames.items():
+            try:
+                ImageManager.INSTANCE.apply_pixels(image_name, width, height, float_pixels)
+            except Exception as e:
+                logger.error("Error applying pixels for %s: %s\n%s", image_name, e, traceback.format_exc())
+
+    if KritaConnection.STATUS != KritaConnection._LAST_DRAWN_STATUS:
+        KritaConnection._LAST_DRAWN_STATUS = KritaConnection.STATUS
+        redraw_blender_areas()
+
+    return 0.02 if KritaConnection.CONNECTION is not None else 0.1
 
 
 @contextmanager
@@ -67,7 +97,9 @@ class KritaConnection:
     PASS = b"2137"
     LINK_INSTANCE = None
     STATUS: str = "listening"
-    CONNECTION = None
+    _LAST_DRAWN_STATUS: str = "listening"
+    CONNECTION: Connection | None = None
+    LINKED_IMAGES: set[str] = set()
     SEND_LOCK = Lock()
     listener = None
 
@@ -80,29 +112,27 @@ class KritaConnection:
         if hasattr(self, "_KritaConnection__STOP_SIGNAL"):
             self.__STOP_SIGNAL.set()
         if KritaConnection.CONNECTION is not None:
-            logger.info("sending close")
             try:
                 KritaConnection.CONNECTION.close()
             except Exception:
                 pass
         elif self.listener is not None:
-            logger.info("accepting")
             try:
-                with Client(
-                    ("localhost", KritaConnection.PORT), authkey=b"2137"
-                ) as connection:
-                    connection.send("close")
+                with Client(("localhost", KritaConnection.PORT), authkey=KritaConnection.PASS) as conn:
+                    conn.send("close")
             except Exception:
                 pass
+            try:
+                self.listener.close()
+            except Exception:
+                pass
+        KritaConnection.LINKED_IMAGES = set()
 
     def timeout_listener(self):
         if self.listener is not None:
-            logger.info("accepting")
             try:
-                with Client(
-                    self.listener.address, authkey=b"2137"
-                ) as connection:
-                    connection.send("close")
+                with Client(self.listener.address, authkey=KritaConnection.PASS) as conn:
+                    conn.send("close")
             except Exception:
                 pass
             try:
@@ -114,11 +144,12 @@ class KritaConnection:
         self.__STOP_SIGNAL = Event()
         self.__THREAD = Thread(target=self.krita_listener, daemon=True)
         self.__THREAD.start()
-        KritaConnection.CONNECTION: None | Connection = None
-        KritaConnection.STATUS = "listening"
+        KritaConnection.CONNECTION = None
+        KritaConnection.LINKED_IMAGES = set()
+        self.update_message("listening")
 
     def update_message(self, message: str):
-        logger.info("UPDATING MESSAGE: %s", message)
+        logger.info("STATUS: %s", message)
         KritaConnection.STATUS = message
 
     @staticmethod
@@ -130,142 +161,104 @@ class KritaConnection:
                 logger.warning("no connection available")
 
     def export_image(self, msg):
-        logger.debug("exporting image msg data: %s", msg["data"])
         image_name = msg["data"]["image"]["name"]
 
         def _read_pixels():
             d = ImageManager.INSTANCE.get_image_from_name(image_name)
             if d is None:
                 return None
-            lenght = len(d.pixels)
-            np_arr = np.empty(lenght, dtype=np.float32)
+            length = len(d.pixels)
+            np_arr = np.empty(length, dtype=np.float32)
             d.pixels.foreach_get(np_arr)
             return d.size[0], d.size[1], np_arr
 
-        img_data = run_on_main_thread(_read_pixels)
+        img_data = enqueue_main_thread(_read_pixels)
         if img_data is None:
             return
         width, height, np_arr = img_data
-        lenght = len(np_arr)
-        logger.info("hello, successfully got things")
+        length = len(np_arr)
 
-        bdepth = 4
         depth = msg["data"]["depth"]
-        if depth == "F32":
-            bdepth = 4
-        elif depth == "F16":
-            bdepth = 2
-        elif depth == "U16":
-            bdepth = 2
-        elif depth == "U8":
-            bdepth = 1
+        bdepth = {"F32": 4, "F16": 2, "U16": 2, "U8": 1}.get(depth, 4)
 
-        logger.info("depth: %s len %s", bdepth, lenght)
         if depth == "U8":
             np_arr = np.rint(np.clip(np_arr, 0.0, 1.0) * 255.0)
         elif depth == "U16":
             np_arr = np.rint(np.clip(np_arr, 0.0, 1.0) * 65535.0)
-        logger.info(
-            "%s %s %s %s %s",
-            lenght,
-            bdepth,
-            lenght * bdepth,
-            width,
-            height * bdepth * width,
-        )
+
         with shared_memory_context(
             name="blender-krita" + str(KritaConnection.PORT),
-            size=lenght * bdepth,
+            size=length * bdepth,
             destroy=False,
             create=False,
         ) as new_shm:
-            logger.info("mem created")
-            t = None
             match depth:
                 case "F32":
-                    t = np.float32  # 'f'
+                    t = np.float32
                 case "F16":
-                    t = np.float16  # 'e'
+                    t = np.float16
                     np_arr = np_arr.astype(t)
                 case "U16":
-                    t = np.uint16  # 'H'
-                    np_arr = np_arr.astype(t)
-                    np_arr = np_arr.reshape(width * height, 4)
+                    t = np.uint16
+                    np_arr = np_arr.astype(t).reshape(width * height, 4)
                     np_arr[:, [2, 0]] = np_arr[:, [0, 2]]
                     np_arr = np_arr.flatten()
                 case "U8":
-                    t = np.uint8  # 'B'
-                    np_arr = np_arr.astype(t)
-                    np_arr = np_arr.reshape(width * height, 4)
+                    t = np.uint8
+                    np_arr = np_arr.astype(t).reshape(width * height, 4)
                     np_arr[:, [2, 0]] = np_arr[:, [0, 2]]
                     np_arr = np_arr.flatten()
                 case _:
                     t = np.float32
-            np_arr = np_arr.reshape((height, width, 4))
-            np_arr = np.flipud(np_arr).flatten()
-            arr = np.frombuffer(new_shm.buf, t, lenght)
-            np.copyto(arr, np_arr)
-            arr = None
+
+            np_arr = np.flipud(np_arr.reshape((height, width, 4))).flatten()
+            arr = np.frombuffer(new_shm.buf, t, length)
+            try:
+                np.copyto(arr, np_arr)
+            finally:
+                del arr
 
     def handle_message(self, msg):
         if not isinstance(msg, dict) or "type" not in msg or "requestId" not in msg:
             return
-        type = msg["type"]
-        match type:
+        msg_type = msg["type"]
+        match msg_type:
             case "REFRESH":
                 size = msg["data"]["size"]
-                pixelsize = int(msg["depth"][1:]) // 8
+                depth = msg["depth"]
+                pixelsize = int(depth[1:]) // 8
                 try:
-                    for image in msg["data"]["names"]:
+                    for image_name in msg["data"]["names"]:
                         try:
                             with shared_memory_context(
-                                name=make_shm_name(KritaConnection.PORT, image),
+                                name=make_shm_name(KritaConnection.PORT, image_name),
                                 size=size[0] * size[1] * pixelsize * 4,
                                 destroy=False,
                                 create=False,
                             ) as existing_shm:
-                                logger.info("refresh initiated %s", len(existing_shm.buf))
-                                self.update_message("got The Image")
-                                count = size[0] * size[1] * 4
-                                match msg["depth"]:
-                                    case "F32":
-                                        pixels_array = np.frombuffer(
-                                            existing_shm.buf, dtype=np.float32, count=count
-                                        ).copy()
-                                    case "F16":
-                                        pixels_array = np.frombuffer(
-                                            existing_shm.buf, dtype=np.float16, count=count
-                                        ).copy()
-                                    case "U8":
-                                        pixels_array = np.frombuffer(
-                                            existing_shm.buf, dtype=np.uint8, count=count
-                                        ).copy()
-                                    case "U16":
-                                        pixels_array = np.frombuffer(
-                                            existing_shm.buf, dtype=np.uint16, count=count
-                                        ).copy()
-                                    case _:
-                                        pixels_array = None
+                                float_pixels = convert_pixels_from_krita(
+                                    existing_shm.buf, size[0], size[1], depth
+                                )
                         except FileNotFoundError as e:
-                            logger.warning("Shared memory missing for %s: %s", image, e)
+                            logger.warning("Shared memory missing for %s: %s", image_name, e)
                             continue
 
-                        if pixels_array is not None:
-                            logger.info("refresh initiated")
-                            run_on_main_thread(
-                                lambda arr=pixels_array, img=image: ImageManager.INSTANCE.update_image(arr, img)
-                            )
-                            logger.info("refresh complete")
-                        self.update_message("connected")
+                        if float_pixels is not None:
+                            with PENDING_FRAMES_LOCK:
+                                PENDING_FRAMES[image_name] = (size[0], size[1], float_pixels)
                 finally:
                     KritaConnection.send_message(
                         {
                             "type": "REFRESH",
-                            "depth": msg["depth"],
+                            "depth": depth,
                             "requestId": msg["requestId"],
                             "data": 1,
                         }
                     )
+
+            case "LINK_STATE":
+                names = msg.get("data") or []
+                KritaConnection.LINKED_IMAGES = set(names)
 
             case "GET_IMAGES":
                 def _get_images():
@@ -273,13 +266,13 @@ class KritaConnection:
                         {
                             "name": image.name,
                             "path": bpy.path.abspath(image.filepath),
+                            "kra_path": resolve_kra_path(image),
                             "size": [image.size[0], image.size[1]],
                         }
                         for image in bpy.data.images
                     ]
 
-                data = run_on_main_thread(_get_images)
-                logger.debug("GET_IMAGES msg: %s", msg)
+                data = enqueue_main_thread(_get_images)
                 KritaConnection.send_message(
                     {
                         "type": "GET_IMAGES",
@@ -287,10 +280,11 @@ class KritaConnection:
                         "requestId": msg["requestId"],
                     }
                 )
-                logger.info("message sent")
 
             case "REMOVE_LINK":
-                run_on_main_thread(lambda: ImageManager.INSTANCE.set_image_name(None))
+                name = msg.get("data")
+                if name:
+                    KritaConnection.LINKED_IMAGES.discard(name)
                 KritaConnection.send_message(
                     {
                         "type": "REMOVE_LINK",
@@ -300,9 +294,7 @@ class KritaConnection:
                 )
 
             case "SELECT_UVS":
-                logger.info("sending UV data: ")
-                logger.info("sending UV data2 ")
-                data = run_on_main_thread(getUvOverlay)
+                data = enqueue_main_thread(lambda: extract_uv_data(selected_only=True))
                 KritaConnection.send_message(
                     {
                         "type": "SELECT_UVS",
@@ -313,8 +305,7 @@ class KritaConnection:
                 )
 
             case "GET_UV_OVERLAY":
-                logger.info("getting uv overlay")
-                data = run_on_main_thread(getUvOverlay)
+                data = enqueue_main_thread(lambda: extract_uv_data(selected_only=False))
                 KritaConnection.send_message(
                     {
                         "type": "GET_UV_OVERLAY",
@@ -325,7 +316,6 @@ class KritaConnection:
                 )
 
             case "IMAGE_TO_LAYER":
-                logger.info("OMG krita requests blender image")
                 self.export_image(msg)
                 KritaConnection.send_message(
                     {
@@ -346,50 +336,69 @@ class KritaConnection:
                 )
 
     def krita_listener(self):
-        configure_logger(KritaConnection.PORT)
-        self.update_message("listening")
         while not self.__STOP_SIGNAL.is_set():
             KritaConnection.LINK_INSTANCE = self
-            address = ("localhost", KritaConnection.PORT)
-            self.update_message("listening")
-            self.listener = Listener(address, authkey=KritaConnection.PASS)
-            listener = self.listener
-            conn = listener.accept()
-            self.update_message("connected")
-            KritaConnection.CONNECTION = conn
-            logger.info("connection accepted")
-            run_on_main_thread(lambda: ImageManager.INSTANCE.set_image_name(None))
+            port = KritaConnection.PORT
+            address = ("localhost", port)
+            listener = None
             try:
-                self.update_message("connected")
+                listener = Listener(address, authkey=KritaConnection.PASS)
+                self.listener = listener
+                self.update_message("listening")
+                conn = listener.accept()
+            except OSError as e:
+                logger.warning("Listener bind/accept failed on port %s: %s", port, e)
+                self.update_message(f"Port {port} in use")
+                if listener is not None:
+                    try:
+                        listener.close()
+                    except Exception:
+                        pass
+                self.listener = None
+                self.__STOP_SIGNAL.wait(2.0)
+                continue
+
+            if self.__STOP_SIGNAL.is_set():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                break
+
+            KritaConnection.CONNECTION = conn
+            KritaConnection.LINKED_IMAGES = set()
+            self.update_message("connected")
+            logger.info("connection accepted")
+            try:
                 while not self.__STOP_SIGNAL.is_set():
-                    pol = conn.poll(0.1)
-                    if not pol:
+                    if not conn.poll(0.1):
                         continue
                     msg = conn.recv()
                     if conn.closed:
                         break
-                    logger.debug("received msg: %s", msg)
                     if msg == "close":
-                        logger.info("closed msg received: %s", msg)
+                        logger.info("closed msg received")
                         conn.close()
-                        run_on_main_thread(lambda: ImageManager.INSTANCE.set_image_name(None))
                         self.update_message("closed")
                         break
-                    else:
-                        self.handle_message(msg)
-
+                    self.handle_message(msg)
+            except (EOFError, OSError):
+                logger.info("Krita connection closed")
             except Exception:
-                logger.error("Error in listener loop: %s", traceback.format_exc())
+                logger.error("Error in listener loop:\n%s", traceback.format_exc())
+            finally:
                 if KritaConnection.CONNECTION is not None:
                     try:
                         KritaConnection.CONNECTION.close()
                     except Exception:
                         pass
+                KritaConnection.CONNECTION = None
+                KritaConnection.LINKED_IMAGES = set()
+                if listener is not None:
+                    try:
+                        listener.close()
+                    except Exception:
+                        pass
+                self.listener = None
 
-            KritaConnection.CONNECTION = None
-
-            listener.close()
-            self.listener = None
-            if self.__STOP_SIGNAL.is_set():
-                KritaConnection.STATUS = "listening"
-                return
+        self.update_message("stopped")

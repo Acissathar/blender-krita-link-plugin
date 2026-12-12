@@ -1,85 +1,96 @@
 import bpy
-import traceback
 
-from BlenderKritaLink.watch import UvWatch,ImagesStateWatch
-from .connection import KritaConnection
+from .connection import KritaConnection, pump_main_thread
 from .image_manager import ImageManager
-from .kra_loader import BKL_OT_open_kra, BKL_OT_reload_kra, menu_func_open_kra
-from .ui import _PT_BlenderKritaLinkPanel
-from .logger import logger, configure_logger
+from .kra_loader import (
+    BKL_OT_open_kra,
+    BKL_OT_reload_kra,
+    menu_func_open_kra,
+    on_save_pre,
+)
+from .logger import configure_logger, logger
+from .ui import BKL_PT_ImageEditor, BKL_PT_NodeEditor, BKL_PT_View3D
+from .watch import WorkspaceWatch, on_depsgraph_update
 
 bl_info = {
     "name": "Blender Krita link",
     "author": "Heisenshark",
-    "version": (0, 4),
+    "version": (0, 5),
     "blender": (2, 80, 0),
     "category": "Paint",
-    "description":"companion to blender krita link plugin, shows connection status and updates images"
+    "description": "Companion to Krita Blender Link plugin with live texture sync and .kra loading",
 }
 
-def label_update(self, context):
-    if context is None or context.area is None or context.area.regions is None:
-        return
-    for region in context.area.regions:
-        if region.type == "UI":
-            region.tag_redraw()
-    return None
 
-def port_update(self, context):
-    new_port = int(context.scene.global_store.connection_port)
-    configure_logger(new_port)
-    if KritaConnection.LINK_INSTANCE is None:
-        KritaConnection.PORT = new_port
-        return
-    logger.info("updating port %s %s %s %s", KritaConnection.PORT, new_port, KritaConnection.LINK_INSTANCE.listener, KritaConnection.CONNECTION)
+def get_prefs():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon is not None else None
+
+
+def _on_port_update(self, context):
+    new_port = int(self.connection_port)
+    logger.info("updating port %s -> %s", KritaConnection.PORT, new_port)
     if new_port == KritaConnection.PORT:
-        return 
+        return
+    KritaConnection.PORT = new_port
     if KritaConnection.CONNECTION is not None:
-        KritaConnection.PORT = new_port
-        KritaConnection.CONNECTION.close()
-    elif KritaConnection.LINK_INSTANCE.listener is not None:
-        KritaConnection.PORT = new_port
+        try:
+            KritaConnection.CONNECTION.close()
+        except Exception:
+            pass
+    elif KritaConnection.LINK_INSTANCE is not None and KritaConnection.LINK_INSTANCE.listener is not None:
         KritaConnection.LINK_INSTANCE.timeout_listener()
-    return 
-
-def update_panel_watch():
-    try:
-        if bpy.context.scene.global_store.label != KritaConnection.STATUS:
-            logger.info("updating panel watch %s %s", bpy.context.scene.global_store.label, KritaConnection.STATUS)
-            bpy.context.scene.global_store.label = KritaConnection.STATUS
-    except Exception as e:
-        logger.error("Error in update_panel_watch: %s\n%s", e, traceback.format_exc())
-    return 0.5
 
 
-class GlobalStore(bpy.types.PropertyGroup):
-    label: bpy.props.StringProperty(
-        name="ConnectionStatus",
-        description="Connection status",
-        default="listening",
-        update=label_update,
-    )
+def _on_log_level_update(self, context):
+    configure_logger(self.log_level)
+
+
+class BKLPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
     connection_port: bpy.props.IntProperty(
-        name="connection port",
-        description="port to connect to krita",
+        name="Connection Port",
+        description="Port to connect to Krita",
         default=65431,
-        update=port_update,
+        min=1024,
+        max=65535,
+        update=_on_port_update,
     )
     sync_toggle: bpy.props.BoolProperty(
-        name="sync uvs and images",
-        description="toggle to sync uv preview and images at a interval",
+        name="Sync UVs and images",
+        description="Automatically sync UV overlay and image list to Krita",
         default=True,
     )
     sync_interval: bpy.props.FloatProperty(
-        name="sync interval",
-        description="sync interval in seconds",
+        name="Sync interval",
+        description="Sync check interval in seconds",
         default=0.5,
         min=0.2,
-        max=10
+        max=10.0,
+    )
+    log_level: bpy.props.EnumProperty(
+        name="Log Level",
+        items=[
+            ("ERROR", "Error", "Only log errors"),
+            ("WARNING", "Warning", "Log warnings and errors"),
+            ("INFO", "Info", "Log info, warnings, and errors"),
+            ("DEBUG", "Debug", "Verbose debug logging"),
+        ],
+        default="WARNING",
+        update=_on_log_level_update,
     )
 
-class DisconnectOperator(bpy.types.Operator): 
-    bl_idname = "object.disconnect_operator"
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "connection_port")
+        layout.prop(self, "sync_toggle")
+        layout.prop(self, "sync_interval")
+        layout.prop(self, "log_level")
+
+
+class BKL_OT_disconnect(bpy.types.Operator):
+    bl_idname = "bkl.disconnect"
     bl_label = "Disconnect"
 
     @classmethod
@@ -88,33 +99,48 @@ class DisconnectOperator(bpy.types.Operator):
 
     def execute(self, context):
         if KritaConnection.CONNECTION is not None:
-            KritaConnection.CONNECTION.close()
+            try:
+                KritaConnection.CONNECTION.close()
+            except Exception:
+                pass
         return {"FINISHED"}
 
+
 def init_connection():
-    new_port = int(bpy.context.scene.global_store.connection_port)
-    configure_logger(new_port)
-    logger.info("init connection %s", new_port)
-    KritaConnection.PORT = new_port
-    connection_instance = KritaConnection()
-    connection_instance.start()
+    prefs = get_prefs()
+    level = prefs.log_level if prefs is not None else "WARNING"
+    port = int(prefs.connection_port) if prefs is not None else 65431
+    configure_logger(level)
+    KritaConnection.PORT = port
+    logger.info("init connection %s", port)
+    KritaConnection().start()
+    return None
+
+
+_CLASSES = (
+    BKLPreferences,
+    BKL_OT_disconnect,
+    BKL_OT_open_kra,
+    BKL_OT_reload_kra,
+    BKL_PT_ImageEditor,
+    BKL_PT_View3D,
+    BKL_PT_NodeEditor,
+)
+
 
 def register():
-    bpy.utils.register_class(_PT_BlenderKritaLinkPanel)
-    bpy.utils.register_class(GlobalStore)
-    bpy.types.Scene.global_store = bpy.props.PointerProperty(type=GlobalStore)
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
     ImageManager()
-    bpy.utils.register_class(DisconnectOperator)
-    bpy.utils.register_class(BKL_OT_open_kra)
-    bpy.utils.register_class(BKL_OT_reload_kra)
+    WorkspaceWatch()
     bpy.types.IMAGE_MT_image.append(menu_func_open_kra)
-    bpy.app.timers.register(update_panel_watch, persistent=True)
-    bpy.app.timers.register(init_connection,first_interval=0.2,persistent=True)
-
-    UvWatch()
-    ImagesStateWatch()
-    bpy.app.timers.register(UvWatch.instance.check_for_changes, first_interval=0.5, persistent=True)
-    bpy.app.timers.register(ImagesStateWatch.instance.check_for_changes, first_interval=0.5, persistent=True)
+    if on_save_pre not in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.append(on_save_pre)
+    if on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(on_depsgraph_update)
+    bpy.app.timers.register(pump_main_thread, first_interval=0.05, persistent=True)
+    bpy.app.timers.register(init_connection, first_interval=0.2, persistent=True)
+    bpy.app.timers.register(WorkspaceWatch.instance.check_for_changes, first_interval=0.5, persistent=True)
 
 
 def unregister():
@@ -124,36 +150,23 @@ def unregister():
         bpy.types.IMAGE_MT_image.remove(menu_func_open_kra)
     except Exception:
         pass
-    try:
-        bpy.utils.unregister_class(_PT_BlenderKritaLinkPanel)
-    except RuntimeError:
-        pass
-    try:
-        bpy.utils.unregister_class(GlobalStore)
-    except RuntimeError:
-        pass
-    try:
-        bpy.utils.unregister_class(BKL_OT_reload_kra)
-    except RuntimeError:
-        pass
-    try:
-        bpy.utils.unregister_class(BKL_OT_open_kra)
-    except RuntimeError:
-        pass
-    try:
-        bpy.utils.unregister_class(DisconnectOperator)
-    except RuntimeError:
-        pass
-    if bpy.app.timers.is_registered(init_connection):
-        bpy.app.timers.unregister(init_connection)
-    if bpy.app.timers.is_registered(update_panel_watch):
-        bpy.app.timers.unregister(update_panel_watch)
-    if UvWatch.instance is not None and bpy.app.timers.is_registered(UvWatch.instance.check_for_changes):
-        bpy.app.timers.unregister(UvWatch.instance.check_for_changes)
-    if ImagesStateWatch.instance is not None and bpy.app.timers.is_registered(ImagesStateWatch.instance.check_for_changes):
-        bpy.app.timers.unregister(ImagesStateWatch.instance.check_for_changes)
-    if hasattr(bpy.types.Scene, "global_store"):
-        del bpy.types.Scene.global_store
+    if on_save_pre in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(on_save_pre)
+    if on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph_update)
+    for fn in (
+        init_connection,
+        pump_main_thread,
+        WorkspaceWatch.instance.check_for_changes if WorkspaceWatch.instance is not None else None,
+    ):
+        if fn is not None and bpy.app.timers.is_registered(fn):
+            bpy.app.timers.unregister(fn)
+    for cls in reversed(_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except RuntimeError:
+            pass
+
 
 if __name__ == "__main__":
     register()

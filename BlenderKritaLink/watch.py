@@ -1,99 +1,88 @@
-from time import time
 import bpy
-from BlenderKritaLink.connection import KritaConnection
-from BlenderKritaLink.uv_extractor import get_fast_hash, getUvOverlay
 
-from .image_manager import ImageManager
-from .kra_loader import check_kra_reloads
-from .logger import logger
+from .connection import KritaConnection
+from .kra_loader import check_kra_reloads, resolve_kra_path
+from .uv_extractor import extract_uv_data, get_uv_state_signature
 
-class UvWatch:
-    last_hash = None
+
+def _get_prefs():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return addon.preferences if addon is not None else None
+
+
+@bpy.app.handlers.persistent
+def on_depsgraph_update(scene, depsgraph):
+    if WorkspaceWatch.instance is not None:
+        WorkspaceWatch.instance.depsgraph_dirty = True
+
+
+class WorkspaceWatch:
     instance = None
+
     def __init__(self) -> None:
-        UvWatch.instance= self
-    
+        WorkspaceWatch.instance = self
+        self.last_images_hash = None
+        self.last_uv_sig = None
+        self.depsgraph_dirty = True
+
     def check_for_changes(self):
-        check_kra_reloads()
-        scene = getattr(bpy.context, "scene", None)
-        if scene is None or not hasattr(scene, "global_store"):
-            return 0.5
-        toggle = scene.global_store.sync_toggle
-        interval = scene.global_store.sync_interval
-        if not toggle or KritaConnection.CONNECTION is None:
-            self.last_hash = None
+        check_kra_reloads(KritaConnection.LINKED_IMAGES)
+
+        prefs = _get_prefs()
+        toggle = prefs.sync_toggle if prefs is not None else True
+        interval = prefs.sync_interval if prefs is not None else 0.5
+
+        if KritaConnection.CONNECTION is None:
+            self.last_images_hash = None
+            self.last_uv_sig = None
+            self.depsgraph_dirty = True
             return interval
-        t = time()
-        try:
-            logger.debug("perfcheck 1: %s", time() - t)
-            new_hash = get_fast_hash()
-            logger.debug("perfcheck 2: %s", time() - t)
-            logger.debug("hashing func: %s (last: %s)", new_hash, self.last_hash)
-            if new_hash != self.last_hash and KritaConnection.CONNECTION is not None:
-                dd = getUvOverlay()
-                logger.info("uv data changed, sending overlay")
-                KritaConnection.send_message(
-                    {
-                        "type": "GET_UV_OVERLAY",
-                        "data": dd,
-                        "noshow": True,
-                        "requestId": -1,
-                    }
-                )
-            self.last_hash = new_hash
-        finally:
-            logger.debug("sync interval: %s", interval)
-        return interval
 
-class ImagesStateWatch():
-    instance = None
-    last_hash= None
-    def __init__(self) -> None:
-        ImagesStateWatch.instance = self
-        
-    def check_for_changes(self):
-        check_kra_reloads()
-        scene = getattr(bpy.context, "scene", None)
-        if scene is None or not hasattr(scene, "global_store"):
-            return 0.5
-        toggle = scene.global_store.sync_toggle
-        interval = scene.global_store.sync_interval
         if not toggle:
             return interval
 
-        data = set()
-        for image in bpy.data.images:
-            data.add(frozenset(
-                {
-                    image.name,
-                    bpy.path.abspath(
-                        image.filepath
-                    ),
-                    image.size[0], 
-                    image.size[1],
-                    ImageManager.INSTANCE.IMAGE_NAME == image.name,
-                })
+        images_state = tuple(
+            (
+                image.name,
+                bpy.path.abspath(image.filepath),
+                resolve_kra_path(image),
+                image.size[0],
+                image.size[1],
             )
-
-        new_hash = hash(frozenset(data))
-        if new_hash != self.last_hash and KritaConnection.CONNECTION is not None:
-            data = []
-            for image in bpy.data.images:
-                data.append(
-                    {
-                        "name": image.name,
-                        "path": bpy.path.abspath(
-                            image.filepath
-                        ),
-                        "size": [image.size[0], image.size[1]],
-                    }
-                )
-            self.last_hash = new_hash
+            for image in bpy.data.images
+        )
+        new_images_hash = hash(images_state)
+        if new_images_hash != self.last_images_hash:
+            self.last_images_hash = new_images_hash
+            payload = [
+                {
+                    "name": name,
+                    "path": path,
+                    "kra_path": kra_path,
+                    "size": [w, h],
+                }
+                for (name, path, kra_path, w, h) in images_state
+            ]
             KritaConnection.send_message(
                 {
                     "type": "GET_IMAGES",
-                    "data": data,
+                    "data": payload,
                     "requestId": -1,
                 }
             )
+
+        cur_uv_sig = get_uv_state_signature()
+        if self.depsgraph_dirty or cur_uv_sig != self.last_uv_sig:
+            self.depsgraph_dirty = False
+            self.last_uv_sig = cur_uv_sig
+            uv_data = extract_uv_data(selected_only=False)
+            KritaConnection.send_message(
+                {
+                    "type": "GET_UV_OVERLAY",
+                    "data": uv_data,
+                    "noshow": True,
+                    "requestId": -1,
+                }
+            )
+
         return interval

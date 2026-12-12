@@ -5,6 +5,7 @@ import zipfile
 import bpy
 from bpy_extras.io_utils import ImportHelper
 
+from .image_manager import redraw_blender_areas
 from .logger import logger
 
 
@@ -18,13 +19,36 @@ def _extract_merged_png(kra_path: str, tmp_dir: str) -> str:
     return tmp_png
 
 
+def resolve_kra_path(img) -> str:
+    kra_path = img.get("kra_path")
+    if kra_path and os.path.isfile(kra_path):
+        return os.path.normpath(kra_path)
+    kra_rel = img.get("kra_relpath")
+    if kra_rel:
+        resolved = os.path.normpath(bpy.path.abspath(kra_rel))
+        if os.path.isfile(resolved):
+            return resolved
+    return os.path.normpath(kra_path) if kra_path else ""
+
+
+def _store_kra_metadata(img, norm_path: str, mtime_ns: str):
+    img["kra_path"] = norm_path
+    img["kra_mtime"] = mtime_ns
+    if bpy.data.filepath:
+        try:
+            img["kra_relpath"] = bpy.path.relpath(norm_path)
+        except ValueError:
+            pass
+
+
 def load_kra_image(filepath: str, existing_image=None):
     norm_path = os.path.normpath(bpy.path.abspath(filepath))
     mtime_ns = str(os.stat(norm_path).st_mtime_ns)
 
     if existing_image is None:
+        norm_cmp = os.path.normcase(norm_path)
         existing_image = next(
-            (img for img in bpy.data.images if img.get("kra_path") == norm_path),
+            (img for img in bpy.data.images if os.path.normcase(resolve_kra_path(img)) == norm_cmp),
             None,
         )
 
@@ -40,6 +64,7 @@ def load_kra_image(filepath: str, existing_image=None):
             existing_image.filepath = ""
             existing_image.colorspace_settings.name = prev_colorspace
             existing_image.update()
+            existing_image.gl_free()
             existing_image.update_tag()
             img = existing_image
         else:
@@ -48,14 +73,15 @@ def load_kra_image(filepath: str, existing_image=None):
             img.pack()
             img.filepath = ""
 
-    img["kra_path"] = norm_path
-    img["kra_mtime"] = mtime_ns
+    _store_kra_metadata(img, norm_path, mtime_ns)
+    redraw_blender_areas()
     return img
 
 
-def check_kra_reloads():
+def check_kra_reloads(linked_names: set[str] | None = None):
+    linked = linked_names or set()
     for img in list(bpy.data.images):
-        kra_path = img.get("kra_path")
+        kra_path = resolve_kra_path(img)
         if not kra_path or not os.path.isfile(kra_path):
             continue
         try:
@@ -64,11 +90,24 @@ def check_kra_reloads():
             continue
         if cur_mtime == img.get("kra_mtime"):
             continue
+        if img.name in linked:
+            img["kra_mtime"] = cur_mtime
+            continue
         try:
             load_kra_image(kra_path, existing_image=img)
             logger.info("Reloaded .kra image: %s", kra_path)
         except (OSError, zipfile.BadZipFile, KeyError) as e:
             logger.warning("Failed to reload .kra image %s: %s", kra_path, e)
+
+
+@bpy.app.handlers.persistent
+def on_save_pre(_dummy):
+    for img in bpy.data.images:
+        if (img.get("kra_path") or img.get("kra_relpath")) and img.is_dirty:
+            try:
+                img.pack()
+            except Exception as e:
+                logger.warning("Failed packing .kra image %s on save: %s", img.name, e)
 
 
 class BKL_OT_open_kra(bpy.types.Operator, ImportHelper):
@@ -105,7 +144,7 @@ class BKL_OT_reload_kra(bpy.types.Operator):
     def execute(self, context):
         reloaded = 0
         for img in list(bpy.data.images):
-            kra_path = img.get("kra_path")
+            kra_path = resolve_kra_path(img)
             if not kra_path or not os.path.isfile(kra_path):
                 continue
             try:

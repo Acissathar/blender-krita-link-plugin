@@ -1,104 +1,82 @@
-from multiprocessing import Lock
+import time
 import bpy
 import numpy as np
-import time
 from .logger import logger
+
+
+def redraw_blender_areas():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for win in wm.windows:
+        screen = getattr(win, "screen", None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type in {"VIEW_3D", "IMAGE_EDITOR", "NODE_EDITOR"}:
+                area.tag_redraw()
+
+
+def convert_pixels_from_krita(raw_buf, width: int, height: int, depth: str) -> np.ndarray | None:
+    if width <= 0 or height <= 0:
+        return None
+    dtype_map = {
+        "U8": np.uint8,
+        "U16": np.uint16,
+        "F16": np.float16,
+        "F32": np.float32,
+    }
+    src_dtype = dtype_map.get(depth)
+    if src_dtype is None:
+        logger.warning("Unsupported depth from Krita: %s", depth)
+        return None
+
+    count = width * height * 4
+    view = np.frombuffer(raw_buf, dtype=src_dtype, count=count).reshape((height, width, 4))
+    out = np.empty((height, width, 4), dtype=np.float32)
+
+    if depth in ("U8", "U16"):
+        out[:] = view[::-1, :, [2, 1, 0, 3]]
+        scale = np.float32(1.0 / 255.0) if depth == "U8" else np.float32(1.0 / 65535.0)
+        np.multiply(out, scale, out=out)
+    else:
+        out[:] = view[::-1, :, :]
+
+    del view
+    return out.reshape(-1)
 
 
 class ImageManager:
     INSTANCE = None
-    UPDATING_IMAGE = Lock()
 
     def __init__(self) -> None:
         if not ImageManager.INSTANCE:
-            self.IMAGE_NAME = None
             ImageManager.INSTANCE = self
 
-    def update_image(self, image_pixels, image_name):
-        logger.debug("mirror_image started")
+    def apply_pixels(self, image_name: str, width: int, height: int, float_pixels: np.ndarray):
         t = time.time()
-        image = self.get_image(image_name)
+        image = bpy.data.images.get(image_name)
         if not image or image.type not in {"IMAGE", "UV_TEST"}:
-            logger.warning("object is not image. %s type: %s", image_name, image.type if image else "None")
+            logger.warning("Target image not found or wrong type: %s", image_name)
             return
 
-        logger.debug("mirror_image loaded in %s", time.time() - t)
-        width = image.size[0]
-        height = image.size[1]
-        expected = width * height * 4
-        if width <= 0 or height <= 0 or len(image_pixels) != expected:
+        if image.size[0] != width or image.size[1] != height:
             logger.warning(
-                "mirror_image size mismatch for %s: expected=%s got=%s dim=%sx%s",
+                "Size mismatch for %s: blender=%sx%s krita=%sx%s",
                 image_name,
-                expected,
-                len(image_pixels),
+                image.size[0],
+                image.size[1],
                 width,
                 height,
             )
             return
 
-        logger.info(
-            "mirror_image sizes: image=%s, input=%s, dim=%sx%s",
-            len(image.pixels),
-            len(image_pixels),
-            width,
-            height,
-        )
-        pixels_reshaped = np.array(image_pixels, copy=True).reshape((height, width, 4))
-        if pixels_reshaped.dtype in (np.uint8, np.uint16):
-            pixels_reshaped[:, :, [2, 0]] = pixels_reshaped[:, :, [0, 2]]
-        mirrored_pixels = np.flipud(pixels_reshaped).reshape(-1)
-        logger.info(
-            "mirror_image processed: mirrored=%s, reshaped=%s, time=%s",
-            len(mirrored_pixels),
-            len(pixels_reshaped),
-            time.time() - t,
-        )
-
-        if mirrored_pixels.dtype == np.uint16:
-            mirrored_pixels = mirrored_pixels.astype(np.float32) / np.float32(65535.0)
-        elif mirrored_pixels.dtype == np.uint8:
-            mirrored_pixels = mirrored_pixels.astype(np.float32) / np.float32(255.0)
-        else:
-            mirrored_pixels = mirrored_pixels.astype(np.float32, copy=False)
-
-        image.pixels.foreach_set(mirrored_pixels)
+        image.pixels.foreach_set(float_pixels)
         image.gl_free()
         image.update()
         image.update_tag()
-        wm = getattr(bpy.context, "window_manager", None)
-        if wm is not None:
-            for win in wm.windows:
-                screen = getattr(win, "screen", None)
-                if screen is None:
-                    continue
-                for area in screen.areas:
-                    if area.type in {"VIEW_3D", "IMAGE_EDITOR", "NODE_EDITOR"}:
-                        area.tag_redraw()
-        logger.info("mirror_image completed in %s", time.time() - t)
+        redraw_blender_areas()
+        logger.debug("apply_pixels %s completed in %.4fs", image_name, time.time() - t)
 
-        if image.is_float:  # I dont know what it is anymore and even how to test this
-            image.pack()
-            image.alpha_mode = "PREMUL"
-            image.alpha_mode = "STRAIGHT"
-        logger.info("mirror_image packed and alpha updated in %s", time.time() - t)
-
-    def get_image(self, name=None):
-        if name is not None:
-            return bpy.data.images.get(name)
-        if not self.IMAGE_NAME:
-            return None
-        return bpy.data.images.get(self.IMAGE_NAME)
-
-    def get_image_from_name(self, name):
+    def get_image_from_name(self, name: str):
         return bpy.data.images.get(name)
-
-    def set_image_name(self, name: str | None):
-        self.IMAGE_NAME = name
-
-    def get_image_size(self, name=None):
-        image = self.get_image(name)
-        if image:
-            return image.size
-        else:
-            return None

@@ -2,19 +2,20 @@ import logging
 
 logger = logging.getLogger("BlenderKritaLink")
 
-def configure_logger(port: int):
-    # Clear existing handlers to avoid duplicate log entries
+_LEVEL_MAP = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def configure_logger(level_name: str = "WARNING"):
     for handler in logger.handlers[:]:
         logger.removeHandler(handler)
-    
-    # Map specific ports to log levels; default to highest level (CRITICAL) for others
-    port_level_map = {
-        65441: logging.INFO,
-        65442: logging.WARNING,
-        65443: logging.ERROR,
-        65444: logging.DEBUG,
-    }
-    logger.setLevel(port_level_map.get(port, logging.WARNING))
+
+    logger.setLevel(_LEVEL_MAP.get(str(level_name).upper(), logging.WARNING))
 
     handler = logging.StreamHandler()
     formatter = logging.Formatter("[BlenderKritaLink] %(levelname)s: %(message)s")
