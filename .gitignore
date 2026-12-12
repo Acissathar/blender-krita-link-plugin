@@ -4,10 +4,7 @@
 !/BlenderKritaLink
 !/blenderKritaLink
 !/KritaBlenderLink
-!cppPart
 !ruff.toml
-!demo.gif
-!demo.mp4
 !panel.png
 /KritaBlenderLink/__pycache__
 !KritaBlenderLink.desktop
