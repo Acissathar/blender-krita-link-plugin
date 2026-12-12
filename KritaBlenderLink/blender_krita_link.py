@@ -581,3 +581,6 @@ class BlenderKritaLink(DockWidget):
     def _handle_uv_overlay_ui(self, data):
         polygons = decode_uv_payload(data)
         UvOverlay.set_polygons(polygons)
+
+    def canvasChanged(self, canvas):
+        pass
