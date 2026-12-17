@@ -3,6 +3,32 @@ import bmesh
 import numpy as np
 
 
+_EMPTY_UV_PAYLOAD = {"format": "numpy_uv_v1", "uvs": b"", "counts": b""}
+_LAST_UV_OVERLAY: dict | None = None
+_BLOCKING_MODAL_PREFIXES = (
+    "TRANSFORM_OT_",
+    "UV_OT_",
+    "MESH_OT_",
+    "SCULPT_OT_",
+)
+
+
+def has_active_modal_edit() -> bool:
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return False
+    for win in wm.windows:
+        for op in getattr(win, "modal_operators", ()):
+            op_id = getattr(op, "bl_idname", "")
+            if (
+                op_id.startswith(_BLOCKING_MODAL_PREFIXES)
+                or "TRANSFORM" in op_id
+                or "_UV_" in op_id
+            ):
+                return True
+    return False
+
+
 def _selected_mesh_objects():
     objs = set(bpy.context.view_layer.objects.selected)
     active = bpy.context.view_layer.objects.active
@@ -12,6 +38,12 @@ def _selected_mesh_objects():
 
 
 def extract_uv_data(selected_only: bool = False) -> dict:
+    global _LAST_UV_OVERLAY
+    if has_active_modal_edit():
+        if not selected_only and _LAST_UV_OVERLAY is not None:
+            return _LAST_UV_OVERLAY
+        return _EMPTY_UV_PAYLOAD
+
     uv_chunks = []
     count_chunks = []
     use_sync = getattr(bpy.context.scene.tool_settings, "use_uv_select_sync", True)
@@ -22,7 +54,6 @@ def extract_uv_data(selected_only: bool = False) -> dict:
             uv_layer = bm.loops.layers.uv.active
             if uv_layer is None:
                 continue
-            bm.faces.ensure_lookup_table()
             if selected_only:
                 if use_sync:
                     faces = [f for f in bm.faces if f.select]
@@ -69,18 +100,25 @@ def extract_uv_data(selected_only: bool = False) -> dict:
             count_chunks.append(counts)
 
     if not uv_chunks:
-        return {"format": "numpy_uv_v1", "uvs": b"", "counts": b""}
+        if not selected_only:
+            _LAST_UV_OVERLAY = _EMPTY_UV_PAYLOAD
+        return _EMPTY_UV_PAYLOAD
 
     all_uvs = np.ascontiguousarray(np.concatenate(uv_chunks, axis=0), dtype=np.float32)
     all_counts = np.ascontiguousarray(np.concatenate(count_chunks, axis=0), dtype=np.int32)
-    return {
+    result = {
         "format": "numpy_uv_v1",
         "uvs": all_uvs.tobytes(),
         "counts": all_counts.tobytes(),
     }
+    if not selected_only:
+        _LAST_UV_OVERLAY = result
+    return result
 
 
 def get_uv_state_signature():
+    if has_active_modal_edit():
+        return None
     parts = []
     for obj in sorted(_selected_mesh_objects(), key=lambda o: o.name):
         if obj.mode == "EDIT":

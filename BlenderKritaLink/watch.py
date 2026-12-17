@@ -2,7 +2,7 @@ import bpy
 
 from .connection import KritaConnection
 from .kra_loader import check_kra_reloads, resolve_kra_path
-from .uv_extractor import extract_uv_data, get_uv_state_signature
+from .uv_extractor import extract_uv_data, get_uv_state_signature, has_active_modal_edit
 
 
 def _get_prefs():
@@ -26,6 +26,10 @@ class WorkspaceWatch:
         self.depsgraph_dirty = True
 
     def check_for_changes(self):
+        if has_active_modal_edit():
+            self.depsgraph_dirty = True
+            return 0.1
+
         check_kra_reloads(KritaConnection.LINKED_IMAGES)
 
         prefs = _get_prefs()
